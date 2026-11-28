@@ -9153,17 +9153,15 @@ _GetSysListViewClickType(xPos, yPos, distinguishItems := False) {
 
 ; Accept only the list's client area; native scrollbars and borders lie outside it.
 ; Use the supplied screen point so delayed classification does not follow the cursor.
-_IsSysListViewClientPoint(xPos, yPos) {
+_IsSysListViewClientPoint(xPos, yPos, ByRef pointClass := "", ByRef listHwnd := 0) {
+    pointClass := ""
+    listHwnd := 0
     VarSetCapacity(point, 8, 0)
-    ; Store screen coordinates in POINT.x and POINT.y for the native point lookup.
     NumPut(xPos, point, 0, "Int")
     NumPut(yPos, point, 4, "Int")
     listHwnd := DllCall("user32\WindowFromPoint", "Int64", NumGet(point, 0, "Int64"), "Ptr")
-    if (!listHwnd)
-        return False
-
-    WinGetClass, pointClass, ahk_id %listHwnd%
-    if (pointClass != "SysListView32")
+    pointClass := GetWindowClassName(listHwnd)
+    if !IsSysListViewClassName(pointClass)
         return False
 
     VarSetCapacity(clientRect, 16, 0)
@@ -9176,17 +9174,91 @@ _IsSysListViewClientPoint(xPos, yPos) {
 
 ; Return true only when the supplied SysListView32 client point appears blank.
 ; Exclude native scrollbars/borders before MSAA or the theme-independent pixel fallback.
-IsSysListViewBlankSpaceClick(xPos, yPos) {
-    if !_IsSysListViewClientPoint(xPos, yPos)
+IsSysListViewBlankSpaceClick(xPos, yPos, ByRef clickType := "", expectedListHwnd := 0) {
+    ; Keep scrollbar/border pixels out of MSAA and uniform-area classification.
+    clickType := ""
+    if (!_IsSysListViewClientPoint(xPos, yPos, pointClass, listHwnd)
+     || (expectedListHwnd && listHwnd != expectedListHwnd))
         return False
 
-    clickType := _GetSysListViewClickType(xPos, yPos)
+    clickType := _GetSysListViewClickType(xPos, yPos, True)
     if (clickType == "blank")
         return True
-    if (clickType == "content")
+    if (clickType == "content" || clickType == "item")
         return False
 
     return AreaLooksUniformFast(xPos, yPos)
+}
+
+; Retain mouse-down identity and reject stale native/WinForms blank-click pairs.
+_SysListViewBlankClickState() {
+    static state := {id: 0, first: ""}
+    return state
+}
+
+_BeginSysListViewClick(hwnd, ctrlNN, x, y, tick, sameHotkey) {
+    state := _SysListViewBlankClickState()
+    priorCritical := A_IsCritical
+    Critical, On
+    state.id += 1
+    click := {id: state.id, first: state.first, hwnd: hwnd, x: x, y: y, tick: tick
+        , sameHotkey: sameHotkey, isList: !!InStr(ctrlNN, "SysListView32", True)
+        , clientPoint: False, listHwnd: 0, blank: False, blankDoubleClick: False, clickType: ""}
+    state.first := ""
+    Critical, %priorCritical%
+    if !click.isList
+        return click
+
+    click.clientPoint := _IsSysListViewClientPoint(x, y, pointClass, listHwnd)
+        && DllCall("user32\IsChild", "Ptr", hwnd, "Ptr", listHwnd, "Int")
+    click.listHwnd := listHwnd
+    return click
+}
+
+_ClassifySysListViewClick(click) {
+    state := _SysListViewBlankClickState()
+    if (state.id != click.id || !click.clientPoint)
+        return False
+    try
+        click.blank := IsSysListViewBlankSpaceClick(click.x, click.y, clickType, click.listHwnd)
+    catch
+        click.blank := False
+    click.clickType := clickType
+    doubleClickTime := DllCall("user32\GetDoubleClickTime", "UInt")
+    maxDeltaX := Max(1, Floor(DllCall("user32\GetSystemMetrics", "Int", 36, "Int") / 2))
+    maxDeltaY := Max(1, Floor(DllCall("user32\GetSystemMetrics", "Int", 37, "Int") / 2))
+    priorCritical := A_IsCritical
+    Critical, On
+    ; A slow accessibility provider must never publish over a newer press.
+    if (state.id != click.id) {
+        Critical, %priorCritical%
+        return False
+    }
+    if click.blank {
+        firstClick := click.first
+        elapsedMs := IsObject(firstClick) ? click.tick - firstClick.tick : -1
+        if (elapsedMs < 0 && IsObject(firstClick))
+            elapsedMs += 0x100000000
+        click.blankDoubleClick := IsObject(firstClick) && click.sameHotkey
+            && firstClick.hwnd == click.hwnd && firstClick.listHwnd == click.listHwnd
+            && elapsedMs >= 0 && elapsedMs <= doubleClickTime
+            && Abs(click.x - firstClick.x) <= maxDeltaX
+            && Abs(click.y - firstClick.y) <= maxDeltaY
+        if !click.blankDoubleClick
+            state.first := {hwnd: click.hwnd, listHwnd: click.listHwnd
+                , x: click.x, y: click.y, tick: click.tick}
+    }
+    Critical, %priorCritical%
+    return True
+}
+
+_CanNavigateUpFromSysListViewClick(click) {
+    state := _SysListViewBlankClickState()
+    return click.blankDoubleClick && state.id == click.id
+        && WinExist("A") == click.hwnd
+        && DllCall("user32\IsChild", "Ptr", click.hwnd, "Ptr", click.listHwnd, "Int")
+        && _IsSysListViewClientPoint(click.x, click.y, pointClass, listHwnd)
+        && listHwnd == click.listHwnd
 }
 
 Explorer__AccRoleSafe(ByRef accObj, childId := 0) {
@@ -13348,22 +13420,35 @@ Return
 
 ; Own the DOWN record until handling ends; fallback capture starts only afterward.
 _ProcessLButton() {
-    local activeBeforeLButton, columnWidthGesture, ctrlNN, hwnd, x, y
+    local activeBeforeLButton, columnWidthGesture, ctrlNN, hwnd, x, y, clickTick, listViewClick
 
+    clickTick := A_TickCount
+    ; Cancel the first click's deferred fit before any second-click probing.
+    SetTimer, SendCtrlAddLabel, Off
+    CancelTbcTypingWorkForContextChange()
     _StopDesktopIconDrag()
     CoordMode, Mouse, Screen
     MouseGetPos, x, y, hwnd, ctrlNN
     activeBeforeLButton := WinExist("A")
+    listViewClick := _BeginSysListViewClick(hwnd, ctrlNN, x, y, clickTick, A_PriorHotkey == A_ThisHotkey)
+    ; Reject scrollbars/borders before width work, lock clearing or double-click actions.
+    if (listViewClick.isList && !listViewClick.clientPoint) {
+        isBlankSpaceExplorer    := False
+        isBlankSpaceNonExplorer := False
+        ; Reset only the lock-clearing candidate, never the actual manual-width lock.
+        _TryClearSendCtrlBlockOnFileViewDoubleClick(0, "", 0, 0)
+        Return
+    }
     columnWidthGesture := _TakeColumnWidthBaseline(hwnd, ctrlNN)
     try {
-        _RunLButtonGesture(columnWidthGesture, hwnd, ctrlNN, x, y, activeBeforeLButton)
+        _RunLButtonGesture(columnWidthGesture, hwnd, ctrlNN, x, y, activeBeforeLButton, listViewClick)
     } finally {
         _FinishColumnWidthGesture(columnWidthGesture)
     }
 }
 
 ; Preserve legacy shared state while keeping this gesture's input and baseline local.
-_RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBeforeLButton) {
+_RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBeforeLButton, listViewClick) {
     global
     local _winClassD
     local directUIClickKind, directUIReadStatus, headerReleasePoint, headerRetryTarget
@@ -13375,7 +13460,10 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     ; The first blank click defers alignment for 125 ms so a second click can
     ; cancel that pending single-click action before double-click navigation.
     SetTimer, SendCtrlAddLabel, Off
-    CancelTbcTypingWorkForContextChange()
+
+    ; Preserve the width baseline before the potentially slow accessibility probe.
+    if (listViewClick.isList && !_ClassifySysListViewClick(listViewClick))
+        Return
 
     WinGetClass, _winClassD, ahk_id %_winIdD%
     ; Record candidate file-view clicks too, so failed header classification is visible.
@@ -13395,14 +13483,6 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     if (desktopIconsHiddenByScript && (_winClassD == "Progman" || _winClassD == "ProgMan" || _winClassD == "WorkerW")) {
         if (DesktopIcons(true))
             desktopIconsVisible := true
-        Return
-    }
-
-    ; Keep native list scrollbars out of click pairing, navigation, and alignment.
-    ; Clear prior blank-space flags so a nearby blank click cannot pair with this press.
-    if (InStr(_winCtrlD, "SysListView32", True) && !_IsSysListViewClientPoint(lbX1, lbY1)) {
-        isBlankSpaceExplorer    := False
-        isBlankSpaceNonExplorer := False
         Return
     }
 
@@ -13464,10 +13544,7 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     ; Native list items also qualify in applications such as 7-Zip; headers and blank space do not.
     desktopDragItem := False
     if (InStr(_winCtrlD, "SysListView32", True)) {
-        try
-            desktopDragItem := (_GetSysListViewClickType(lbX1, lbY1, True) == "item")
-        catch
-            desktopDragItem := False
+        desktopDragItem := (listViewClick.clickType == "item")
     }
     if ((_winClassD == "CabinetWClass" && directUIClickKind == "item") || desktopDragItem)
         _StartDesktopIconDrag(_winIdD, lbX1, lbY1)
@@ -13505,6 +13582,9 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
         Return
     }
 
+    ; A newer press may have arrived during the title-bar/accessibility probes.
+    if (listViewClick.isList && _SysListViewBlankClickState().id != listViewClick.id)
+        Return
     tooltip,
     GoSub, DisableTimers
 
@@ -13586,7 +13666,8 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
                         && (A_TimeSincePriorHotkey <= k_DoubleClickTime)
                         && (Abs(lbX1-lbX2) < 25 && Abs(lbY1-lbY2) < 25)
                         && (InStr(_winCtrlD, "SysListView32", True) || InStr(_winCtrlD, "DirectUIHWND", True))
-    if (allowDoubleClicks && (IsObject(explorerDirectUIDoubleClick) || isLegacyDoubleClick)) {
+    if (allowDoubleClicks && (IsObject(explorerDirectUIDoubleClick) || isLegacyDoubleClick
+        || listViewClick.blankDoubleClick)) {
         if headerTraceCandidate
             _DebugTrace_ExplorerHeader("header_click_routed"
                 , "hwnd=" . _winIdD . " reason=file_view_double_click kind=[" . directUIClickKind . "]"
@@ -13595,18 +13676,17 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
         ; Consume this rapid click sequence before performing its custom action
         ; so a third or fourth click cannot be interpreted as another pair.
         allowDoubleClicks := False
-        ; Everything opens results itself; never inject parent-folder navigation
-        ; or its tooltip. Blank-space detection still serves column alignment.
-        if (!InStr(_winClassD, "EVERYTHING", True)
-            && (isBlankSpaceExplorer || isBlankSpaceNonExplorer)) {
-            if (InStr(_winCtrlD, "SysListView32", True)) {
+        ; Native/WinForms navigation requires both current and prior blank points.
+        ; The legacy flags remain only for the separate DirectUI navigation path.
+        if (listViewClick.isList) {
+            if _CanNavigateUpFromSysListViewClick(listViewClick) {
                 Send, {Backspace}
                 SetTimer, RunDynaExprTimeout, -1
             }
-            else {
-                Send, !{Up}
-                SetTimer, RunDynaExprTimeout, -1
-            }
+        }
+        else if (isBlankSpaceExplorer || isBlankSpaceNonExplorer) {
+            Send, !{Up}
+            SetTimer, RunDynaExprTimeout, -1
         }
 
         KeyWait, Lbutton, U T3
@@ -13644,7 +13724,7 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
 
     ; A quiet gap makes this the first click of a new sequence and rearms the
     ; custom action for a matching second click.
-    If (!allowDoubleClicks && A_TimeSincePriorHotkey > 350)
+    If (!allowDoubleClicks && A_TimeSincePriorHotkey > (listViewClick.isList ? k_DoubleClickTime : 350))
         allowDoubleClicks := True
 
     prevPath := ""
@@ -13675,7 +13755,7 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
                 ; tooltip, %result%
             }
             else if (InStr(_winCtrlD, "SysListView32", True)) {
-                isBlankSpaceExplorer := IsSysListViewBlankSpaceClick(lbX1, lbY1)
+                isBlankSpaceExplorer := listViewClick.blank
             }
 
             If (!isColumnHeader && (isBlankSpaceExplorer || isItemClick)) {
@@ -13714,12 +13794,29 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     else
         KeyWait, LButton, U T5
 
+    if (listViewClick.isList && _SysListViewBlankClickState().id != listViewClick.id) {
+        GoSub, EnableTimers
+        Return
+    }
     If !(_winClassD == "CabinetWClass" || _winClassD == "#32770")  {
         if (InStr(_winCtrlD,"SysHeader32", True)) {
             isColumnHeader := True
         }
-        if (InStr(_winCtrlD, "SysListView32", True))
-            isBlankSpaceNonExplorer := IsSysListViewBlankSpaceClick(lbX1, lbY1)
+        if (InStr(_winCtrlD, "SysListView32", True)) {
+            ; A rebuilt ClassNN must not receive the captured list's click result.
+            nonExplorerDownListViewHwnd := 0
+            try
+                ControlGet, nonExplorerDownListViewHwnd, Hwnd,, %_winCtrlD%, ahk_id %_winIdD%
+            catch
+                nonExplorerDownListViewHwnd := 0
+            if (!nonExplorerDownListViewHwnd || nonExplorerDownListViewHwnd != listViewClick.listHwnd
+             || !DllCall("user32\IsChild", "Ptr", _winIdD, "Ptr", nonExplorerDownListViewHwnd, "Int")) {
+                isBlankSpaceNonExplorer := False
+                GoSub, EnableTimers
+                Return
+            }
+            isBlankSpaceNonExplorer := listViewClick.blank
+        }
         else
             isBlankSpaceNonExplorer := AreaLooksUniformFast(lbX1, lbY1, 0xFFFFFF)
     }
