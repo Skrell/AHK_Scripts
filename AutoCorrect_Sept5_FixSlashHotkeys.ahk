@@ -1276,51 +1276,179 @@ Gui, GUIHighlighter: +HwndHighlighter
 Gui, GUIHighlighter: +AlwaysOnTop +Toolwindow -Caption +Owner +Lastfound
 Gui, GUIHighlighter: Color, %k_border_color%
 
-; --- Overlay GUI init (create once at startup) ---
-;
-; Overlay lifecycle for !Tab / !`:
-;   Script startup
-;      |
-;      +--> Gui, Overlay:New
-;      |
-;      +--> Overlay_Prewarm()
-;            |
-;            +--> Overlay_SetAlpha(0)
-;            +--> Gui, Overlay:Show 1x1 transparent
-;
-;   First real preview during !Tab / !`
-;      |
-;      +--> Overlay_ShowHole(...)
-;            |
-;            +--> Overlay_CancelFade()
-;            +--> Gui, Overlay:Show on target monitor
-;            +--> Overlay_SetHoleRegion_WorkArea(...)
-;            +--> Overlay_FadeTo(..., allowModifierAbort := True)
-;
-;   Repeated cycling while Alt remains held
-;      |
-;      +--> Overlay_MoveHole(...)
-;            |
-;            +--> reuse the same overlay window
-;            +--> re-show it and reassert its topmost Z-order
-;            +--> update the hole region in place
-;            +--> fade in only if its alpha had reached 0
-;
-;   Alt released / cycle ends
-;      |
-;      +--> Overlay_Hide(...)
-;            |
-;            +--> Overlay_CancelFade()
-;            +--> Overlay_FadeTo(..., allowModifierAbort := False)
-;            +--> reset full region
-;            +--> Gui, Overlay:Hide
-;
-;   Fresh !Tab / !` during hide fade
-;      |
-;      +--> Overlay_ShowHole(...)
-;            |
-;            +--> Overlay_CancelFade() stops the old hide fade
-;            +--> new preview takes over immediately
+/*
+OVERLAY LIFECYCLE TIMELINE - ONE RETAINED WINDOW AND INLINE OPACITY FADES
+
+Scope and example
+-----------------
+Normal flow: 1st Alt+Tab selection, 2nd Tab while Alt remains held, then Alt release.
+The right-hand lane is a separate Alt+X cancellation interaction, NOT the 2nd Tab.
+Execution switches lanes: the normal caller is paused while Alt+X executes.
+This is an illustrative source trace, not recorded or measured event timing.
+
+Shared state:
+  overlayHwnd         = the retained overlay window handle.
+  overlayAlphaCurrent = the last applied opacity (0 transparent, 255 opaque).
+  overlayFadeToken    = shared cancellation counter; illustrative start value 0.
+Each Overlay_FadeTo() invocation has its OWN localFadeToken and fade calculations.
+The normal preview target k_Opacity is currently 220; the hole remains cut out.
+
+Current test state:
+  The initial Overlay_CancelFade() inside Overlay_ShowHole() is COMMENTED OUT.
+  It does not increment the counter in this trace.
+  Overlay_FadeTo() and Overlay_Hide() still invoke Overlay_CancelFade().
+  Fade helpers are defined in the included DetermineCaptionButtonLib.ahk.
+
+Time   Normal Alt+Tab execution                     Conditional Alt+X cancellation
+ |     -----------------------------------------   -------------------------------------
+ |
+ |     STARTUP
+ |       Create Overlay GUI once.
+ |       Overlay_Prewarm(): show a tiny, transparent surface.
+ |
+ |     1ST WINDOW SELECTION
+ |       |
+ |       +-- Cycle(): activate window for 1st selection
+ |       +-- Overlay_ShowHole()
+ |             |
+ |             +-- SKIPPED: ; Overlay_CancelFade()
+ |             |     Test change; shared counter remains 0.
+ |             |
+ |             +-- show retained overlay on mouse monitor
+ |             +-- Overlay_SetHoleRegion_WorkArea(...)
+ |             |     Apply 1st selection's hole immediately.
+ |             |
+ |             +-- Overlay_FadeTo(..., k_Opacity, 30, ...)
+ |                   |
+ |                   +-- localFadeToken := Overlay_CancelFade()
+ |                   |     Shared counter: 0 -> 1.
+ |                   |     This fade's private localFadeToken = 1.
+ |                   |
+ |                   +-- calculate iterations and opacity step
+ |                   |
+ |                   +-- FADE-IN LOOP START
+ |                   |     Compare local token with shared counter.
+ |                   |       1 == 1: continue.
+ |                   |     Overlay_SetAlpha(next opacity)
+ |                   |       Visible frame; update overlayAlphaCurrent.
+ |                   |     Sleep, 5 between frames, except after last.
+ |                   |
+ |                   |                             + - - - - - - - - - - - - - - - - - -+
+ |                   |                             : IF Alt+X interrupts this fade:     :
+ |                   [execution paused] ---------->:                                    :
+ |                                                 : !x:: cancellation hotkey           :
+ |                                                 :   CanceledWinSwap := True          :
+ |                                                 :   Hide highlighter/title popup.    :
+ |                                                 :   ResetWins restores window order. :
+ |                                                 :     Existing hole/opacity remain;  :
+ |                                                 :     no full-black cover is added.  :
+ |                                                 :                                    :
+ |                                                 :   Overlay_Hide(30)                 :
+ |                                                 :     Overlay_CancelFade()           :
+ |                                                 :       Shared counter: 1 -> 2.      :
+ |                                                 :     Overlay_FadeTo(..., 0, ...)    :
+ |                                                 :       Overlay_CancelFade()         :
+ |                                                 :         Shared counter: 2 -> 3.    :
+ |                                                 :         Its localFadeToken = 3.    :
+ |                                                 :                                    :
+ |                                                 :       CANCELLATION FADE-OUT LOOP   :
+ |                                                 :         Compare 3 == 3.            :
+ |                                                 :         Apply next lower opacity.  :
+ |                                                 :         Sleep, 5 between frames.   :
+ |                                                 :         Repeat to zero; return.    :
+ |                                                 :     Reset region; hide overlay.    :
+ |                                                 :                                    :
+ |                                                 :   Sleep, 1000; finish cancellation :
+ |                                                 :   cleanup; hotkey returns.         :
+ |                   [execution resumes] <---------:                                    :
+ |                   |                             + - - - - - - - - - - - - - - - - - -+
+ |                   |
+ |                   +-- next fade-in loop iteration:
+ |                   |     IF Alt+X lane ran:
+ |                   |       localFadeToken (1) != overlayFadeToken (3)
+ |                   |       RETURN from this fade; no further opacity frames.
+ |                   |       Overlay_ShowHole() then returns to its caller.
+ |                   |       The caller itself was NOT cancelled by the token.
+ |                   |
+ |                   |     OTHERWISE:
+ |                   |       1 == 1: apply / sleep / repeat until finished.
+ |                   |
+ |                   +-- FADE-IN LOOP END; return
+ |             +-- Overlay_ShowHole() returns
+ |
+ |     NORMAL CONTINUATION BELOW ASSUMES ALT+X WAS NOT USED.
+ |       Finish 1st Tab release handling and draw the title popup.
+ |       See the PENDING-TAB TIMELINE beside DrawWindowTitlePopup().
+ |
+ |     2ND WINDOW SELECTION - ALT STILL HELD
+ |       |
+ |       +-- same Cycle() loop processes 2nd Tab
+ |       +-- activate window for 2nd selection
+ |       +-- Overlay_MoveHole()
+ |             +-- reshape SAME overlay for 2nd selection
+ |             |     Existing positive opacity: no fade is normally needed.
+ |             |
+ |             + - - - - - - - - - - - - - - - - - - - - - - - - +
+ |             : IF overlayAlphaCurrent < 1:                     :
+ |             :   Overlay_FadeTo() runs another inline fade-in. :
+ |             :   Example: a prior off-monitor target hid it.   :
+ |             + - - - - - - - - - - - - - - - - - - - - - - - - +
+ |             +-- return
+ |       +-- wait for 2nd Tab release; update title popup
+ |
+ |     ALT RELEASED - NORMAL SELECTION COMPLETION
+ |       |
+ |       + - - - - - - - - - - - - - - - - - - - - - - - - - - - -+
+ |       : IF !LclickSelected and a title popup exists:           :
+ |       :   ClearWindowTitlePopup()                              :
+ |       :     POPUP-DISMISSAL LOOP (separate from overlay fade)  :
+ |       :       Set popup alpha: 200,175,150,125,100,75,50,25.   :
+ |       :       Sleep, 20 after each of these 8 opacity updates. :
+ |       :     Hide title popup; return.                          :
+ |       + - - - - - - - - - - - - - - - - - - - - - - - - - - - -+
+ |       |
+ |       + - - - - - - - - - - - - - - - - - - - - - - - - - +
+ |       : IF !CanceledWinSwap and cycleCount > 2:           :
+ |       :   Overlay_FadeTo(overlayHwnd, 255, 5)             :
+ |       :   One loop iteration, no between-frame sleep.     :
+ |       :   Opacity reaches 255; the hole is still present. :
+ |       + - - - - - - - - - - - - - - - - - - - - - - - - - +
+ |       +-- Altup: conditional window-order/activation work
+ |       |
+ |       +-- Overlay_Hide(30)
+ |             +-- Overlay_CancelFade(): increment shared counter
+ |             +-- Overlay_FadeTo(..., 0, ..., False)
+ |                   +-- increment counter again; save localFadeToken
+ |                   +-- FADE-OUT LOOP START
+ |                   |     Check saved token against shared counter.
+ |                   |     Overlay_SetAlpha(next lower opacity)
+ |                   |     Sleep, 5 between frames, except after last.
+ |                   |     Repeat to zero; token mismatch returns early.
+ |                   |     False permits fading after Alt/Esc release.
+ |                   +-- FADE-OUT LOOP END; return
+ |             +-- reset full region; Gui, Overlay:Hide; return
+ |       |
+ |       +-- AltupCleanup: hitTAB := False; reset session state
+ |       +-- finish modifier cleanup; hotkey returns
+ v
+
+Behavioral boundaries
+---------------------
+- Every fade loop runs inline in its caller; none is an overlay timer callback.
+- A 2nd Tab does NOT cancel the 1st selection's fade. Its selection work runs
+  after that fade returns; normal hole movement has no interpolation loop.
+- Preview fade-in checks Alt/Esc release: if both are up, apply the target alpha
+  and break. That early finish differs from the token-mismatch return.
+- The normal fade-out finishes before hitTAB is cleared. Repeating the same
+  Alt+Tab hotkey does not provide a fade-out takeover in that normal path.
+- A token return stops only its Overlay_FadeTo() invocation. Remaining caller
+  code still runs; for example, Overlay_Hide() still resets/hides its window.
+- Sleep values and configured fade durations are not measured elapsed times.
+  At fadeMs = 30, the overlay loop has 6 updates and 5 requested Sleep, 5 pauses.
+- Longer inline fades can delay selection handling; a complete Tab press during
+  the initial fade can be missed. The popup's pending flag does not sample Tab
+  during the overlay fade loop.
+*/
 
 ; Stores the most recent desktop-shell hover time for automatic icon fade.
 Global desktopIconsLastDesktopHoverTick := A_TickCount
@@ -6841,9 +6969,10 @@ Return
         ;          -> repeated Tab presses call Overlay_MoveHole(...)
         ;          -> release Alt calls Overlay_Hide(...)
         ;
-        ; The preview/show fades are modifier-abortable so they stop once the
-        ; cycle keys are no longer held. The hide fade is the opposite: it is
-        ; allowed to finish after Alt release unless a fresh cycle cancels it.
+        ; Preview fades apply their target alpha and finish at a key-state
+        ; check once LAlt and Esc are both up; hide fades ignore that release.
+        ; These calls run inline. A fresh normal Alt+Tab session cannot start
+        ; before the hide fade and cleanup finish; Tab does not cancel a fade.
         firstDraw       := True
         hitTAB          := True
 
@@ -7467,8 +7596,9 @@ CycleAppWindows(activeProcessName, activeClass) {
         If LclickSelected || CanceledWinSwap
             break
 
-        ; Consume any cycle key that arrived during DrawWindowTitlePopup() before waiting
-        ; on a brand-new ` press. This is what prevents the missed second-key problem.
+        ; Consume one cycle-key press observed during DrawWindowTitlePopup().
+        ; The Boolean retains at most one advance: a complete press between
+        ; checkpoints can be missed, and multiple presses can merge.
         bufferedAdvance      := bufferedCycleAdvance
         bufferedCycleAdvance := False
         If !bufferedAdvance
@@ -7787,7 +7917,7 @@ ClearRect(hwnd := "") {
             sleep, 5
         }
 
-        decrement_amount := 15
+        decrement_amount := 10
         Loop, % floor(255/decrement_amount)
         {
             current_trans := 255-(decrement_amount * A_Index)
@@ -8032,10 +8162,10 @@ Overlay_ShowHole(holePosX, holePosY, holeSizeW, holeSizeH, overlayAlpha := 180, 
     if (!overlayIsReady || !overlayHwnd || !DllCall("IsWindow", "ptr", overlayHwnd))
         return 0
 
-    ; Stop any older show/hide fade before positioning the next preview. This
-    ; keeps the new overlay from inheriting stale alpha writes from the previous
-    ; cycle and removes the "rubber-band" feeling during rapid window switching.
-    Overlay_CancelFade()
+    ; Early fade cancellation is disabled for the current test.
+    ; Reaching Overlay_FadeTo() below still advances the shared token;
+    ; returning before that call does not cancel an existing fade here.
+    ; Overlay_CancelFade()
 
     If !GetKeyState("LAlt","P") && !GetKeyState("Esc","P")
         return 0
@@ -8104,18 +8234,15 @@ Overlay_ShowHole(holePosX, holePosY, holeSizeW, holeSizeH, overlayAlpha := 180, 
     If !GetKeyState("LAlt","P") && !GetKeyState("Esc","P")
         return 0
 
-    ; Show overlay exactly over the selected monitor's work area.
-    ; Keeping the overlay sized to the active monitor minimizes the surface area
-    ; Windows has to composite on each alpha step, which helps the fade feel more
-    ; immediate and reduces the chance of cross-monitor redraw artifacts.
+    ; Size the retained overlay to the mouse monitor's work area rather than
+    ; the virtual desktop. This bounds the rectangle covered by this window.
     Gui, Overlay:Show, % "x" areaLeft " y" areaTop " w" areaWidth " h" areaHeight " NA"
     ; Reassert this dimmer HWND in the topmost band each time it is shown so the
     ; retained WindowTitle popup cannot leave the hole-overlay visually buried.
     WinSetZOrderNoActivate(overlayHwnd, HWND_TOPMOST, SWP_SHOWWINDOW)
 
-    ; If currently transparent, reset alpha baseline.
-    ; This guarantees the fade always starts from a known invisible state after a
-    ; hide, rather than briefly reusing an older partially visible alpha level.
+    ; Normalize an alpha below 1 to exactly zero before starting the fade.
+    ; Otherwise retain the current alpha as this preview's starting opacity.
     if (overlayAlphaCurrent < 1)
         Overlay_SetAlpha(overlayHwnd, 0)
 
@@ -8124,22 +8251,20 @@ Overlay_ShowHole(holePosX, holePosY, holeSizeW, holeSizeH, overlayAlpha := 180, 
     holeRelX := clipLeft - areaLeft
     holeRelY := clipTop  - areaTop
 
-    ; Update the cut-out before the fade ramps in so the first visible frame is
-    ; already aligned to the target window. That avoids a one-frame flash where a
-    ; full-screen dimmer appears before the hole is carved out.
+    ; Apply the selected hole rectangle before starting the opacity fade.
+    ; The retained overlay may already be visible at a nonzero alpha.
     Overlay_SetHoleRegion_WorkArea(overlayHwnd, areaWidth, areaHeight, holeRelX, holeRelY, clippedHoleW, clippedHoleH)
 
-    ; Force repaint only if part of the requested hole was outside the monitor edges.
-    ; Redrawing only on geometry edge cases avoids unnecessary extra paint work on
-    ; every cycle step, which helps the repeated overlay moves stay fluid.
+    ; Force a repaint here only when the requested rectangle crossed a work-area
+    ; edge; the in-bounds path does not issue this extra Redraw command.
     if (shouldRedraw)
         WinSet, Redraw,, ahk_id %overlayHwnd%
 
     If !GetKeyState("LAlt","P") && !GetKeyState("Esc","P")
         return 0
 
-    ; Fade from the current alpha instead of toggling visibility in one shot so
-    ; the overlay eases in smoothly even when the previous cycle left it mid-fade.
+    ; Run the opacity fade inline from the last clamped alpha request.
+    ; This call returns when the fade finishes or takes an early-exit branch.
     Overlay_FadeTo(overlayHwnd, overlayAlpha, fadeMs, overlayAlphaCurrent)
 
     return overlayHwnd
@@ -8178,17 +8303,12 @@ Overlay_SetHoleRegion_WorkArea(overlayHwnd, areaWidth, areaHeight, holeX, holeY,
     ; Create the hole region.
     regHole := DllCall("gdi32\CreateRectRgn" , "int", holeX , "int", holeY , "int", holeRight , "int", holeBottom , "ptr")
 
-    ; Subtract the hole from the full region.
-    ; This updates the visible "donut" shape on the same overlay HWND, which is
-    ; smoother than destroying and rebuilding a GUI around the highlighted window
-    ; every time the selection changes.
+    ; Subtract the hole from the full region while retaining the overlay HWND.
+    ; This region update does not destroy or recreate the overlay GUI.
     DllCall("gdi32\CombineRgn", "ptr", regFull, "ptr", regFull, "ptr", regHole, "int", 4) ; RGN_DIFF
 
-    ; Apply the region to the overlay.
-    ; Windows takes ownership of regFull after SetWindowRgn succeeds.
-    ; Because the region swap happens in-place on the existing overlay window, the
-    ; hole can track the selection with much less visual popping than a hide/show
-    ; approach.
+    ; Apply the replacement region to the existing overlay window.
+    ; Windows owns regFull if SetWindowRgn succeeds; True requests a redraw.
     DllCall("user32\SetWindowRgn" , "ptr", overlayHwnd , "ptr", regFull , "int", True)
 
     ; We still own regHole and must delete it.
@@ -8265,10 +8385,8 @@ Overlay_MoveHole(holePosX := "", holePosY := "", holeSizeW := "", holeSizeH := "
         return 0
     }
 
-    ; Reuse the same overlay window and just move its region to the next target.
-    ; Avoiding window recreation here is the main reason repeated cycle presses
-    ; feel like a continuous animation instead of a series of flashes.
-    ; Make sure the overlay is positioned on the selected monitor's work area.
+    ; Reuse the same overlay HWND for the next selection without rebuilding it.
+    ; Position it over the mouse monitor's work area before replacing its region.
     Gui, Overlay:Show, % "x" areaLeft " y" areaTop " w" areaWidth " h" areaHeight " NA"
     ; Reassert the overlay here too because repeated Alt+Tab moves reuse the same
     ; HWND and must keep it above normal windows even after other popups reshuffle z-order.
@@ -8278,9 +8396,8 @@ Overlay_MoveHole(holePosX := "", holePosY := "", holeSizeW := "", holeSizeH := "
     holeRelX := clipLeft - areaLeft
     holeRelY := clipTop - areaTop
 
-    ; Apply the updated donut region using overlay-relative coordinates so the
-    ; highlight moves by reshaping the same surface already on screen. That keeps
-    ; movement smooth because only the hole geometry changes between frames.
+    ; Apply the updated hole rectangle in overlay-relative coordinates.
+    ; This replaces the region directly; there is no hole-movement frame loop.
     Overlay_SetHoleRegion_WorkArea(overlayHwnd, areaWidth, areaHeight, holeRelX, holeRelY, clippedHoleW, clippedHoleH)
 
     ; A preceding off-monitor target hides this one overlay at alpha 0. Resume
@@ -8288,8 +8405,8 @@ Overlay_MoveHole(holePosX := "", holePosY := "", holeSizeW := "", holeSizeH := "
     if (overlayAlphaCurrent < 1)
         Overlay_FadeTo(overlayHwnd, k_Opacity, 30, overlayAlphaCurrent)
 
-    ; Skip forced redraws when not needed so high-frequency cycle input does not
-    ; pay an extra repaint cost on every step.
+    ; doRedraw controls this explicit repaint. It defaults to True, and current
+    ; callers omit the argument, so ordinary cycling issues Redraw on each move.
     if (doRedraw)
         WinSet, Redraw,, ahk_id %overlayHwnd%
 
@@ -8302,11 +8419,10 @@ Overlay_Prewarm() {
     if (!overlayHwnd || !DllCall("IsWindow", "ptr", overlayHwnd))
         return 0
 
-    ; Pre-show the overlay once at startup as a tiny fully transparent window.
-    ; This "warms" the HWND, its layered-window state, and the compositor path
-    ; before the user ever sees it. Doing that startup work early removes the
-    ; first-use hitch that would otherwise make the first overlay animation feel
-    ; noticeably rougher than later ones.
+    ; Show a 1x1, fully transparent overlay once during startup to initialize
+    ; its region, layered alpha, and GUI show path before first use.
+    ; This is intended to reduce first-use setup work; this function does not
+    ; measure a timing improvement or establish that visible hitches are removed.
     regFull := DllCall("gdi32\CreateRectRgn" , "int", 0, "int", 0 , "int", 1, "int", 1 , "ptr")
     DllCall("user32\SetWindowRgn", "ptr", overlayHwnd, "ptr", regFull, "int", True)
 
@@ -8323,17 +8439,17 @@ Overlay_Hide(fadeMs := 100) {
     if (!overlayIsReady || !overlayHwnd || !DllCall("IsWindow", "ptr", overlayHwnd))
         return
 
-    ; Let the hide fade continue after Alt/Esc release. That gives the overlay a
-    ; short tail-off instead of an abrupt vanish, while the fade token still lets
-    ; a new preview interrupt immediately if the user starts cycling again.
+    ; Let this inline hide fade continue after LAlt/Esc release.
+    ; A separate overlay request can change the token; this fade then returns
+    ; at its next token check, without cancelling the rest of this function.
     Overlay_CancelFade()
-    ; Fade all the way back to alpha 0 here so the next Cycle() preview can start
-    ; from a fully transparent baseline and draw in with a clean fade-in instead
-    ; of inheriting leftover opacity from the previous overlay instance.
+    ; Fade toward alpha 0 from the last clamped alpha request.
+    ; A token mismatch can end the loop before reaching that target;
+    ; the region reset and GUI hide below still execute afterward.
     Overlay_FadeTo(overlayHwnd, 0, fadeMs, overlayAlphaCurrent, False)
 
-    ; Reset to a full region only after the fade logic runs so the next show starts
-    ; from a clean surface without having to rebuild the overlay from scratch.
+    ; Reset to the A_ScreenWidth/A_ScreenHeight rectangle after the fade call
+    ; returns, even on cancellation; the retained GUI is hidden below.
     regFull := DllCall("gdi32\CreateRectRgn" , "int", 0, "int", 0 , "int", A_ScreenWidth, "int", A_ScreenHeight , "ptr")
     DllCall("user32\SetWindowRgn", "ptr", overlayHwnd, "ptr", regFull, "int", True)
 
@@ -24507,6 +24623,112 @@ HideWindowTitlePopup() {
     if (WindowTitleID && WinExist("ahk_id " . WindowTitleID))
         Gui, WindowTitle:Hide
 }
+
+/*
+PENDING-TAB TIMELINE - REMEMBER A 2ND PRESS DURING TITLE-POPUP DRAWING
+
+Purpose and example
+-------------------
+DrawWindowTitlePopup() can observe a Tab press before Cycle() reaches its next
+KeyWait, Tab, D. It records one pending advance rather than cancelling drawing.
+This is the popup DRAWING path; its separate dismissal fade is shown in the
+OVERLAY LIFECYCLE TIMELINE near Overlay GUI initialization.
+
+Illustrative case:
+  Alt remains held throughout; Shift is up; at least 3 eligible windows exist.
+  The 1st selection uses GroupedWindows[2]; the 2nd uses GroupedWindows[3].
+  The 2nd Tab is pressed AND released before the 1st popup finishes drawing.
+  It is physically down at a popup checkpoint; this is not measured timing.
+
+Values and ownership:
+  bufferedCycleAdvance = global Boolean written by DrawWindowTitlePopup().
+  bufferedAdvance      = Cycle()'s local Boolean copy used to select its branch.
+  cycleCount           = current selected list slot, NOT a count of Tab presses.
+  gwHwndId             = handle read from GroupedWindows[cycleCount] for WinActivate.
+  hitTAB = True and hitTilde = False in this example.
+
+Time   Physical keyboard input        Script execution
+ |     ----------------------------   ----------------------------------------------
+ |
+ |     Alt + 1st Tab pressed           Cycle()
+ |                                      +-- bufferedCycleAdvance := False
+ |                                      +-- cycleCount := 2
+ |                                      +-- activate window for 1st selection
+ |                                      +-- show hole; finish initial overlay fade-in
+ |
+ |     1st Tab released                 +-- KeyWait, Tab, U returns
+ |     Alt still held                   |
+ |                                      +-- DrawWindowTitlePopup(1st selected window)
+ |                                            |
+ |                                            +-- 1st key checkpoint:
+ |                                            |     Tab is up.
+ |                                            |     bufferedCycleAdvance stays False.
+ |                                            +-- prepare retained popup GUI/text
+ |
+ |     2nd Tab pressed                        +-- 2nd key checkpoint:
+ |     Alt still held                         |     hitTAB = True; Tab down = True.
+ |                                            |     Alt+Tab terms evaluate:
+ |                                            |       False OR (True AND True) = True
+ |                                            |     bufferedCycleAdvance := True
+ |                                            |     ONE advance is now remembered.
+ |
+ |     2nd Tab released                       +-- continue popup drawing
+ |     Alt still held                         |     Shared flag remains True.
+ |                                            |
+ |                                            +-- remaining checkpoint expressions:
+ |                                            |     True OR ... = True
+ |                                            |     Short-circuit: no new key sample
+ |                                            |     is needed once the flag is True.
+ |                                            |     Tab release does not erase it.
+ |                                            |
+ |                                            +-- finish popup; return WindowTitleID
+ |                                      |
+ |                                      +-- enter selection loop
+ |                                      +-- bufferedAdvance := bufferedCycleAdvance
+ |                                      |     Local copy is True.
+ |                                      +-- bufferedCycleAdvance := False
+ |                                      |     Shared flag is ready for another press.
+ |                                      |
+ |                                      +-- if !bufferedAdvance
+ |                                      |     !True = False: skip
+ |                                      |     KeyWait, Tab, D T0.1.
+ |                                      |     No additional Tab press is required.
+ |                                      |
+ |                                      +-- if (bufferedAdvance || !ErrorLevel)
+ |                                      |     True OR ... = True: advance selection.
+ |                                      +-- cycleCount += 1 (2 -> 3)
+ |                                      +-- gwHwndId := GroupedWindows[3]
+ |                                      +-- WinActivate, ahk_id %gwHwndId%
+ |                                      +-- WinGetPosEx(gwHwndId, wx, wy, ww, wh)
+ |                                      +-- Overlay_MoveHole(wx, wy, ww, wh)
+ |                                      |     Reshape SAME visible overlay; return.
+ |                                      |     No fade needed at overlayAlphaCurrent >= 1.
+ |                                      |
+ |                                      +-- KeyWait, Tab, U
+ |                                      |     Returns immediately: 2nd Tab is up.
+ |                                      +-- read new window's app name/process path
+ |                                      +-- DrawWindowTitlePopup(2nd selected window)
+ |                                            +-- update retained text/icon/geometry
+ |                                            +-- no 3rd Tab in this example:
+ |                                            |     pending flag stays False.
+ |                                            +-- return
+ v
+
+Limits and relation to overlay fading
+------------------------------------
+- The 1st popup finishes drawing BEFORE the 2nd window is activated.
+- This flag remembers input; it does not interrupt, cancel, or skip popup drawing.
+- The four checkpoint expressions sample current physical key state; they are
+  not a queue of keyboard events. A complete press between checks can be missed.
+- Multiple presses before consumption can merge into ONE pending advance:
+  True OR True stays True; the Boolean does not become a press count.
+- If bufferedAdvance is False, Cycle() instead uses KeyWait, Tab, D T0.1.
+  A detected down event sets ErrorLevel = 0, permitting the same advance branch.
+- The buffered decision updates the selected window, overlay hole, and title
+  popup together through Cycle(); it is not a separate popup animation system.
+- No Tab-buffer sampling occurs inside Overlay_FadeTo(). Making that inline fade
+  longer can delay or lose a 2nd Tab before popup drawing begins.
+*/
 
 DrawWindowTitlePopup(hwnd, vtext := "", pathToExe := "", centerOnWin := False) {
     global bufferedCycleAdvance, hitTAB, hitTilde, k_Opacity, WindowTitleID, WindowTitle, WindowTitleIcon, WindowTitleText

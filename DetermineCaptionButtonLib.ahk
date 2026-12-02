@@ -200,6 +200,25 @@ GetMonitorRectangleByDisplayNumber(displayNumber, useWorkArea, ByRef left, ByRef
     return true
 }
 
+; Read screen-space mouse coordinates and optional window/control outputs by reference.
+; Match MouseGetPos's output order and restore the caller's mode even on an error.
+; Request window/control lookup only when the caller supplied those output variables.
+_GetScreenMousePos(ByRef mouseX := "", ByRef mouseY := "", ByRef windowHwnd := "", ByRef controlName := "") {
+    local priorCoordModeMouse := A_CoordModeMouse
+
+    try {
+        CoordMode, Mouse, Screen
+        if (IsByRef(controlName))
+            MouseGetPos, mouseX, mouseY, windowHwnd, controlName
+        else if (IsByRef(windowHwnd))
+            MouseGetPos, mouseX, mouseY, windowHwnd
+        else
+            MouseGetPos, mouseX, mouseY
+    } finally {
+        CoordMode, Mouse, %priorCoordModeMouse%
+    }
+}
+
 ; Resolve one VirtualDesktopAccessor export from the loaded library module.
 _gp(name)
 {
@@ -1021,8 +1040,7 @@ DebugRolesUnderMouse() {
     local acc, childId, cur, fn_DebugRolesUnderMouse_mx, fn_DebugRolesUnderMouse_my
     local out, parent, role
 
-    CoordMode, Mouse, Screen
-    MouseGetPos, fn_DebugRolesUnderMouse_mx, fn_DebugRolesUnderMouse_my
+    _GetScreenMousePos(fn_DebugRolesUnderMouse_mx, fn_DebugRolesUnderMouse_my)
     childId := 0
     acc := Acc_ObjectFromPoint(childId, fn_DebugRolesUnderMouse_mx, fn_DebugRolesUnderMouse_my)
     if !IsObject(acc) {
@@ -1072,59 +1090,65 @@ Explorer_GetSelection() {
 }
 
 ; Return the second eligible window on a display, or the first one after ref_hwndID.
+; Restore the caller's hidden-window detection on return or exception.
 FindSecondMostWindow(ref_hwndID := "", displayNumber := 0) {
     local firstFound, fn_FindSecondMostWindow_currentMonHasActWin, fn_FindSecondMostWindow_hwndID
-    local mmState, monitorCount, targetID, winList
+    local mmState, monitorCount, priorDetectHiddenWindows, targetID, winList
 
     monitorCount := GetMonitorCount()
-    DetectHiddenWindows, Off
+    priorDetectHiddenWindows := A_DetectHiddenWindows
+    try {
+        DetectHiddenWindows, Off
 
-    firstFound := False
-    targetID   := 0
+        firstFound := False
+        targetID   := 0
 
-    WinGet, winList, List,
-    if (!displayNumber)
-        displayNumber := GetMouseDisplayNumber()
+        WinGet, winList, List,
+        if (!displayNumber)
+            displayNumber := GetMouseDisplayNumber()
 
-    Loop, %winList%
-    {
-        fn_FindSecondMostWindow_hwndID := winList%A_Index%
-        If IsAltTabWindow(fn_FindSecondMostWindow_hwndID) && !IsAlwaysOnTop(fn_FindSecondMostWindow_hwndID) {
-            WinGet, mmState, MinMax, ahk_id %fn_FindSecondMostWindow_hwndID%
+        Loop, %winList%
+        {
+            fn_FindSecondMostWindow_hwndID := winList%A_Index%
+            If IsAltTabWindow(fn_FindSecondMostWindow_hwndID) && !IsAlwaysOnTop(fn_FindSecondMostWindow_hwndID) {
+                WinGet, mmState, MinMax, ahk_id %fn_FindSecondMostWindow_hwndID%
 
-            If (mmState > -1) {
-                If (monitorCount > 1) {
-                    fn_FindSecondMostWindow_currentMonHasActWin := IsWindowOnDisplayNumber(fn_FindSecondMostWindow_hwndID, displayNumber)
-                }
-                Else {
-                    fn_FindSecondMostWindow_currentMonHasActWin := True
-                }
-
-                if !ref_hwndID {
-                    ; With no reference, skip the first eligible window and
-                    ; return the second eligible window in Z order.
-                    If (!firstFound && fn_FindSecondMostWindow_currentMonHasActWin)
-                        firstFound := True
-                    Else If (firstFound && fn_FindSecondMostWindow_currentMonHasActWin) {
-                        targetID := fn_FindSecondMostWindow_hwndID
-                        break
+                If (mmState > -1) {
+                    If (monitorCount > 1) {
+                        fn_FindSecondMostWindow_currentMonHasActWin := IsWindowOnDisplayNumber(fn_FindSecondMostWindow_hwndID, displayNumber)
                     }
-                }
-                Else {
-                    ; With a reference, begin considering eligible windows only
-                    ; after that window has appeared in the Z-order enumeration.
-                    If (fn_FindSecondMostWindow_hwndID == ref_hwndID) {
-                        firstFound := True
+                    Else {
+                        fn_FindSecondMostWindow_currentMonHasActWin := True
                     }
-                    Else If (firstFound && fn_FindSecondMostWindow_currentMonHasActWin) {
-                        targetID := fn_FindSecondMostWindow_hwndID
-                        break
+
+                    if !ref_hwndID {
+                        ; With no reference, skip the first eligible window and
+                        ; return the second eligible window in Z order.
+                        If (!firstFound && fn_FindSecondMostWindow_currentMonHasActWin)
+                            firstFound := True
+                        Else If (firstFound && fn_FindSecondMostWindow_currentMonHasActWin) {
+                            targetID := fn_FindSecondMostWindow_hwndID
+                            break
+                        }
+                    }
+                    Else {
+                        ; With a reference, begin considering eligible windows only
+                        ; after that window has appeared in the Z-order enumeration.
+                        If (fn_FindSecondMostWindow_hwndID == ref_hwndID) {
+                            firstFound := True
+                        }
+                        Else If (firstFound && fn_FindSecondMostWindow_currentMonHasActWin) {
+                            targetID := fn_FindSecondMostWindow_hwndID
+                            break
+                        }
                     }
                 }
             }
         }
+        Return targetID
+    } finally {
+        DetectHiddenWindows, %priorDetectHiddenWindows%
     }
-    Return targetID
 }
 
 ; Compute the second alpha value required for two layered windows to produce a
@@ -1179,8 +1203,7 @@ GetClassName(hwnd) {
 
 ; Return the cached display number for the monitor containing the mouse.
 GetCurrentDisplayNumber(){
-    CoordMode, Mouse, Screen
-    MouseGetPos, mx, my
+    _GetScreenMousePos(mx, my)
 
     monitorInfo := GetMonitorRecordForPoint(mx, my)
     return IsObject(monitorInfo) ? monitorInfo.displayNumber : 0
@@ -1234,8 +1257,7 @@ GetMouseDisplayNumber(buffer := 0)
 {
     global currMonHeight, currMonWidth, g_MonitorsByDisplayNumber
 
-    Coordmode, Mouse, Screen
-    MouseGetPos, mouseX, mouseY
+    _GetScreenMousePos(mouseX, mouseY)
 
     for displayNumber, monitorInfo in g_MonitorsByDisplayNumber {
         fullArea := monitorInfo.fullArea
@@ -1251,21 +1273,32 @@ GetMouseDisplayNumber(buffer := 0)
 }
 
 ; Return the cached display number for a window's current or restored monitor.
-GetWindowDisplayNumber(windowHwnd) {
+; Optional ByRef details report the original lookup result without repeating native calls.
+GetWindowDisplayNumber(windowHwnd, ByRef lookupDetails := "") {
     global g_MonitorsByDisplayNumber
     static monitorDefaultToNearest := 2  ; MONITOR_DEFAULTTONEAREST
     static windowPlacementSize := 44
     static swShowMinimized := 2
 
-    if !windowHwnd
+    captureDetails := IsByRef(lookupDetails)
+    if (captureDetails)
+        lookupDetails := ""
+
+    if !windowHwnd {
+        if (captureDetails)
+            lookupDetails := "lookup=invalid_window"
         return 0
+    }
 
     VarSetCapacity(windowPlacement, windowPlacementSize, 0)
     ; Set WINDOWPLACEMENT.length so GetWindowPlacement accepts the caller-provided structure.
     NumPut(windowPlacementSize, windowPlacement, 0, "UInt")
 
-    if !DllCall("GetWindowPlacement", "Ptr", windowHwnd, "Ptr", &windowPlacement)
+    if !DllCall("GetWindowPlacement", "Ptr", windowHwnd, "Ptr", &windowPlacement) {
+        if (captureDetails)
+            lookupDetails := "lookup=api_failed api=GetWindowPlacement lastError=" . A_LastError . " dllError=" . ErrorLevel
         return 0
+    }
 
     showCmd := NumGet(windowPlacement, 8, "UInt")
 
@@ -1288,19 +1321,48 @@ GetWindowDisplayNumber(windowHwnd) {
         NumPut(windowBottom, targetRect, 12, "Int")
     } else {
         ; Use actual current rect for normal/maximized windows.
-        if !DllCall("GetWindowRect", "Ptr", windowHwnd, "Ptr", &targetRect)
+        if !DllCall("GetWindowRect", "Ptr", windowHwnd, "Ptr", &targetRect) {
+            if (captureDetails)
+                lookupDetails := "lookup=api_failed api=GetWindowRect lastError=" . A_LastError . " dllError=" . ErrorLevel
             return 0
+        }
     }
 
     targetMonitorHandle := DllCall("MonitorFromRect", "Ptr", &targetRect, "UInt", monitorDefaultToNearest, "Ptr")
-    if !targetMonitorHandle
+    if !targetMonitorHandle {
+        ; MonitorFromRect does not document a meaningful GetLastError value.
+        if (captureDetails)
+            lookupDetails := "lookup=api_failed api=MonitorFromRect dllError=" . ErrorLevel
         return 0
-
-    for displayNumber, monitorInfo in g_MonitorsByDisplayNumber {
-        if (monitorInfo.monitorHandle = targetMonitorHandle)
-            return displayNumber
     }
 
+    if (captureDetails)
+        lookupContext := " monitorHandle=" . targetMonitorHandle . " showCmd=" . showCmd
+            . " targetRect=" . NumGet(targetRect, 0, "Int") . "," . NumGet(targetRect, 4, "Int")
+            . "," . NumGet(targetRect, 8, "Int") . "," . NumGet(targetRect, 12, "Int")
+
+    for displayNumber, monitorInfo in g_MonitorsByDisplayNumber {
+        if (monitorInfo.monitorHandle = targetMonitorHandle) {
+            if (captureDetails)
+                lookupDetails := "lookup=matched" . lookupContext
+            return displayNumber
+        }
+    }
+
+    if (captureDetails) {
+        cachedCount := 0
+        cachedMonitors := ""
+        for cachedDisplayNumber, cachedMonitorInfo in g_MonitorsByDisplayNumber {
+            cachedCount += 1
+            cachedMonitors .= (cachedMonitors = "" ? "" : ";")
+                . "display=" . cachedDisplayNumber . ",handle=" . cachedMonitorInfo.monitorHandle
+                . ",rect=" . cachedMonitorInfo.fullArea.left . "," . cachedMonitorInfo.fullArea.top
+                . "," . cachedMonitorInfo.fullArea.right . "," . cachedMonitorInfo.fullArea.bottom
+        }
+        lookupDetails := "lookup=cache_miss" . lookupContext
+            . " cacheIsObject=" . IsObject(g_MonitorsByDisplayNumber) . " cachedCount=" . cachedCount
+            . " cachedMonitors=[" . cachedMonitors . "]"
+    }
     return 0
 }
 
@@ -1677,6 +1739,8 @@ IsWindowOnCurrentVirtualDesktop(hwnd) {
 
 ; Return true when a window is mostly inside the requested Windows display number.
 IsWindowOnDisplayNumber(thisWindowHwnd, targetDisplayNumber := 0) {
+    local H, monitorBottom, monitorLeft, monitorRight, monitorTop, overlapRatio, state, W, X, Y
+
     X := Y := W := H := 0
     WinGet, state, MinMax, ahk_id %thisWindowHwnd%
 
@@ -1697,12 +1761,10 @@ IsWindowOnDisplayNumber(thisWindowHwnd, targetDisplayNumber := 0) {
     if !GetMonitorRectangleByDisplayNumber(targetDisplayNumber, false, monitorLeft, monitorTop, monitorRight, monitorBottom)
         return false
 
-    Critical, On
-
-    ;Check If the focus window in on the requested monitor index
+    ; All operands and the result are local; this calculation needs no Critical
+    ; toggle, so the caller's interruption mode and batching setting stay intact.
     ; https://math.stackexchange.com/questions/2449221/calculating-percentage-of-overlap-between-two-rectangles
     overlapRatio := ((max(X, monitorLeft) - min(X+W, monitorRight)) * (max(Y, monitorTop) - min(Y+H, monitorBottom))) / (W * H)
-    Critical, Off
     Return (overlapRatio > 0.50)
 }
 
@@ -1734,8 +1796,7 @@ Min(a,b) {
 MouseIsOverTaskbarButtonGroup() {
     local CtrlUnderMouseId, ctype, mClass, pt, WindowUnderMouseID, x, y
 
-    CoordMode, Mouse, Screen
-    MouseGetPos, x, y, WindowUnderMouseID, CtrlUnderMouseId
+    _GetScreenMousePos(x, y, WindowUnderMouseID, CtrlUnderMouseId)
 
     WinGetClass, mClass, ahk_id %WindowUnderMouseID%
     If (InStr(mClass,"TrayWnd",False) && InStr(mClass,"Shell",False) && CtrlUnderMouseId != "TrayNotifyWnd1") {
@@ -1751,8 +1812,7 @@ MouseIsOverTaskbarButtonGroup() {
 MouseIsOverTaskbarTray() {
     local CtrlUnderMouseId, mClass, WindowUnderMouseID
 
-    CoordMode, Mouse, Screen
-    MouseGetPos, , , WindowUnderMouseID, CtrlUnderMouseId
+    _GetScreenMousePos(, , WindowUnderMouseID, CtrlUnderMouseId)
 
     WinGetClass, mClass, ahk_id %WindowUnderMouseID%
 
@@ -1867,9 +1927,12 @@ MoveMouseToDefaultDialogButton(hwndDlg := "", moveSpeed := 0) {
 
     if (moveSpeed > 0) {
         oldCoordModeMouse := A_CoordModeMouse
-        CoordMode, Mouse, Screen
-        MouseMove, %targetPosX%, %targetPosY%, %moveSpeed%
-        CoordMode, Mouse, %oldCoordModeMouse%
+        try {
+            CoordMode, Mouse, Screen
+            MouseMove, %targetPosX%, %targetPosY%, %moveSpeed%
+        } finally {
+            CoordMode, Mouse, %oldCoordModeMouse%
+        }
     }
     else {
         DllCall("user32\SetCursorPos", "Int", targetPosX, "Int", targetPosY)
@@ -1878,17 +1941,17 @@ MoveMouseToDefaultDialogButton(hwndDlg := "", moveSpeed := 0) {
     return btnHwnd
 }
 
-; Invalidate prior overlay fade loops so only the current transition can update alpha.
+; Advance the shared counter so prior fades return at a later token check.
 Overlay_CancelFade() {
     global overlayFadeToken
-    ; Every new show/hide request bumps the token so older fade loops stop
-    ; writing alpha immediately. This prevents two overlapping animations from
-    ; fighting each other and producing flicker or abrupt opacity jumps.
+    ; Incrementing this counter does not terminate an AHK execution path.
+    ; Each active Overlay_FadeTo() invocation compares its saved token with
+    ; this shared value at a loop checkpoint and returns on a mismatch.
     overlayFadeToken++
     return overlayFadeToken
 }
 
-; Fade the existing overlay to a target alpha without allowing old fades to interfere.
+; Run an inline opacity fade, checking its saved cancellation token each iteration.
 Overlay_FadeTo(overlayHwnd, alphaTarget, fadeMs := 100, alphaStart := "", allowModifierAbort := True) {
     global overlayFadeToken, overlayAlphaCurrent
 
@@ -1904,10 +1967,9 @@ Overlay_FadeTo(overlayHwnd, alphaTarget, fadeMs := 100, alphaStart := "", allowM
     if (fadeMs < 1)
         fadeMs := 1
 
-    ; Break the fade into small ~5 ms steps so opacity ramps gradually instead
-    ; of jumping straight to the end state. Starting from the current alpha also
-    ; means a new fade can continue seamlessly from whatever frame was already on
-    ; screen, which avoids a visible snap when the user cycles quickly.
+    ; Use ceil(fadeMs/5) opacity updates, requesting Sleep, 5 between updates.
+    ; These are iteration counts and requested delays, not elapsed-time scheduling.
+    ; The loop runs in its caller; no timer callback advances this fade.
     iterations := ceil(fadeMs/5)
     if (iterations > 0) {
         transIncr  := (alphaTarget - alphaStart)/iterations
@@ -1915,16 +1977,15 @@ Overlay_FadeTo(overlayHwnd, alphaTarget, fadeMs := 100, alphaStart := "", allowM
 
         Loop, %iterations%
         {
-            ; If a newer fade started, stop ASAP so only one animation source is
-            ; updating opacity. That keeps the transition coherent during rapid
-            ; Alt+Tab / Alt+` input.
+            ; Return if another request changed the counter since this call saved it.
+            ; Cancellation is detected here; it does not unwind callers or promise
+            ; execution stops at the instant the shared counter changes.
             If (localFadeToken != overlayFadeToken)
                 return
 
-            ; Show/preview fades should stop immediately once the cycle keys are up,
-            ; but hide fades are allowed to finish unless a newer fade supersedes them.
-            ; The effect is that the overlay appears responsive on release while the
-            ; fade-out can still visually taper off instead of disappearing hard.
+            ; With allowModifierAbort enabled, observe LAlt/Esc release here,
+            ; apply alphaTarget, and break. Hide fades pass False, so release alone
+            ; does not stop them; they still check the cancellation token above.
             If (allowModifierAbort && !GetKeyState("LAlt","P") && !GetKeyState("Esc","P")) {
                 Overlay_SetAlpha(overlayHwnd, alphaTarget)
                 break
@@ -1932,8 +1993,8 @@ Overlay_FadeTo(overlayHwnd, alphaTarget, fadeMs := 100, alphaStart := "", allowM
 
             Overlay_SetAlpha(overlayHwnd, alphaNow)
             if(A_Index < iterations) {
-                ; Yield briefly between frames so Windows can present the updated
-                ; alpha and make the fade read as motion rather than one delayed jump.
+                ; Request Sleep, 5 between opacity updates. This function does not
+                ; measure elapsed time or compensate for a longer pause.
                 sleep, 5
                 alphaNow += transIncr
             }
@@ -1941,37 +2002,18 @@ Overlay_FadeTo(overlayHwnd, alphaTarget, fadeMs := 100, alphaStart := "", allowM
     }
 }
 
-; alphaPrimary is the transparency of the top window.
-; alphaTarget is the final combined opacity you want after both windows are layered.
-; The function first clamps both values into the valid 0..255 range.
-; It figures out how much of the background still shows through the first window.
-; Then it computes how transparent the second window must be so the total visible background matches the target.
-; It clamps that result to a valid range, converts it back to an AHK alpha value, rounds it, and returns it.
-
-; ------------------------------------------------------------
-; Shows an existing (already-created) Overlay GUI and updates
-; the hole rectangle + transparency without recreating the GUI.
-;
-; Notes:
-; - Assumes the GUI and the Progress control already exist.
-; - Changing clickThrough is supported via ExStyle toggling.
-; - If you need to change overlayColor dynamically, we set it here.
-; ------------------------------------------------------------
-; Apply one alpha value to the existing overlay window.
+; Set the existing overlay's layered alpha and record the clamped opacity request.
 Overlay_SetAlpha(overlayHwnd, alphaVal) {
     global overlayAlphaCurrent
 
     alphaVal := ClampAlpha(alphaVal)
 
-    ; Keep the overlay as a layered window so the compositor can blend opacity
-    ; changes against the already-existing surface. That lets fades happen as
-    ; cheap alpha updates instead of forcing hide/show or full window rebuilds,
-    ; which is what keeps the dimming transition visually smooth.
+    ; Enable WS_EX_LAYERED on the retained overlay HWND before requesting a
+    ; per-window alpha update; this does not recreate the GUI.
     WinSet, ExStyle, +0x80000, ahk_id %overlayHwnd%  ; WS_EX_LAYERED
 
-    ; Apply only a new per-window alpha value. Because the same HWND stays alive,
-    ; each fade step modifies the current frame in place and avoids the flash that
-    ; would come from recreating the overlay window between animation frames.
+    ; Request a new per-window alpha on the existing HWND.
+    ; This API call does not change the hole geometry or window placement.
     DllCall("user32\SetLayeredWindowAttributes"
         , "ptr", overlayHwnd
         , "uint", 0
@@ -1993,7 +2035,7 @@ Overlay_SetOpacity(alphaVal, fadeMs := 0) {
     else if (alphaVal > 255)
         alphaVal := 255
 
-    ; Cancel a prior fade so its timer cannot overwrite this newer opacity request.
+    ; Advance the token so a prior inline fade returns at its next token check.
     Overlay_CancelFade()
 
     if (fadeMs > 0) {
