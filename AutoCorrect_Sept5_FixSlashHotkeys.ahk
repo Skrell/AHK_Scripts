@@ -3352,6 +3352,7 @@ OnWinActiveChange(hWinEventHook, vEvent, hWnd)
     ; cleanup paths, so they must remain global rather than shadowing globals locally.
     global hitTAB, k_debugTraceExplorerCtrlAddEnabled, LbuttonEnabled, prevActiveWindows, StopRecursion
 
+    ; Ignore suppressed, Tab-owned, or missing activations before cancelling typing work for a new target.
     if (StopRecursion || hitTab || !hWnd)
         return
 
@@ -3370,6 +3371,7 @@ OnWinActiveChange(hWinEventHook, vEvent, hWnd)
         WinGetClass, vWinClass, % "ahk_id " hWnd
         WinGetTitle, vWinTitle, % "ahk_id " hWnd
         WinGet, vWinProc, ProcessName, ahk_id %hWnd%
+        ; Stop activation polling once identifying text or a popup is available, before classifying the window.
         if (vWinClass != "" || vWinTitle != "" || WinExist("ahk_class #32768") || WinExist("ahk_class MsoCommandBarPopup"))
             break
         sleep, 1
@@ -3380,24 +3382,29 @@ OnWinActiveChange(hWinEventHook, vEvent, hWnd)
     isFirstTrackedActivation := !HasVal(prevActiveWindows, hWnd)
     isTaskbarExplorerSpawn := isFirstTrackedActivation && _ClaimTaskbarExplorerSpawn(hWnd, vWinClass, taskbarExplorerClickX, taskbarExplorerClickY)
 
+    ; Keep Run out of generic dialog exclusion tests so its later placement handling remains available.
     If !(vWinClass == "#32770" && vWinTitle == "Run") {
         WinGet, vWinStyle, Style, % "ahk_id " hWnd
         dialogKind := ClassifyDialog32770(hWnd, vWinClass)
 
         ; A missing or empty child snapshot is inconclusive. Abandon this
         ; activation attempt rather than incorrectly treating it as "plain".
+        ; Abandon an inconclusive dialog classification before plain-dialog or sizing rules can guess its role.
         if (dialogKind == "unknown") {
             Thread, NoTimers, False
             Return
         }
 
+        ; Reject excluded, plain, unsupported-style, or vanished windows before fade waits and alignment setup.
         if (   (!isTaskbarExplorerSpawn && IsOverException(hWnd))
             || dialogKind == "plain"
             || ((vWinStyle & 0xFFF00000 == 0x94C00000) && vWinClass != "#32770")
             || !WinExist("ahk_id " hWnd)) {
+            ; Keep recognized popup/status windows topmost before returning from the excluded-window path.
             if (vWinClass == "#32768" || vWinClass == "OperationStatusWindow") {
                 WinSet, AlwaysOnTop, On, ahk_id %hWnd%
             }
+            ; Apply the existing plain-dialog z-order adjustment before leaving this excluded activation.
             if (dialogKind == "plain") {
                 ; WinActivate, ahk_id %hWnd%
                 WinSet, AlwaysOnTop, On, ahk_id %hWnd%
@@ -3416,6 +3423,7 @@ OnWinActiveChange(hWinEventHook, vEvent, hWnd)
     ; wait only when their focused control requires Ctrl+Add setup.
     ; New Everything windows use the native-header timer below, so they also skip
     ; this focus-dependent wait before direct SysListView32 sizing begins.
+    ; Wait for eligible first-activation fades before placement; new Everything windows use their separate native route.
     if (isFirstTrackedActivation && vWinProc != "Everything.exe"
      && (isTaskbarExplorerSpawn || NeedsSendCtrlAddFadeWait(hWnd, initFocusedCtrlForWait))) {
         WaitForFadeInStop(hWnd)
@@ -3423,22 +3431,28 @@ OnWinActiveChange(hWinEventHook, vEvent, hWnd)
 
     LbuttonEnabled := False
 
+    ; Run placement and sizing setup for new windows and returning shell/dialog hosts before final width reseeding.
     if ( isFirstTrackedActivation || vWinClass == "#32770" || vWinClass == "CabinetWClass" ) {
         Critical, On
+        ; Add a first activation only if it is still absent while the shared history update is protected.
         if (isFirstTrackedActivation && !HasVal(prevActiveWindows, hWnd))
             prevActiveWindows.push(hWnd)
         Critical, Off
 
         taskbarExplorerMoveMade := False
         WinGet, state, MinMax, ahk_id %hWnd%
+        ; Place only non-minimized windows before applying dialog z-order and alignment rules.
         if (state > -1) {
+            ; Give claimed taskbar Explorer placement first choice before the general cross-monitor move.
             if (isTaskbarExplorerSpawn) {
                 taskbarExplorerMoveMade := _MoveTaskbarExplorerSpawn(hWnd, taskbarExplorerClickX, taskbarExplorerClickY)
             }
 
+            ; Consider ordinary monitor placement only if the taskbar route did not already move this titled window.
             If (!taskbarExplorerMoveMade && vWinTitle != "" && GetMonitorCount() > 1) {
                 currentMon := GetMouseDisplayNumber()
                 currentMonHasActWin := IsWindowOnDisplayNumber(hWnd, currentMon)
+                ; Send the cross-monitor shortcut only after the window-membership check rejects the mouse monitor.
                 If !currentMonHasActWin {
                     WinActivate, ahk_id %hWnd%
                     Send, #+{Left}
@@ -3446,15 +3460,18 @@ OnWinActiveChange(hWinEventHook, vEvent, hWnd)
             }
         }
 
+        ; Apply the common-dialog topmost rule before considering ordinary windows with an existing dialog.
         if (vWinClass == "#32770") {
             WinSet, AlwaysOnTop, On, ahk_id %hWnd%
         }
+        ; Adjust ordinary-window/dialog z-order only after the activated window was ruled out as a dialog itself.
         else if (vWinClass != "#32770" && WinExist("ahk_class #32770")) {
             WinSet, AlwaysOnTop, On,  ahk_id %hWnd%
             WinSet, AlwaysOnTop, Off, ahk_class #32770
             WinSet, AlwaysOnTop, Off, ahk_id %hWnd%
         }
 
+        ; Finish the non-dialog Save-title case before file-view scanning or column sizing can run.
         if (InStr(vWinTitle, "Save", False) && vWinClass != "#32770") {
             LbuttonEnabled := True
             Thread, NoTimers, False
@@ -3464,17 +3481,20 @@ OnWinActiveChange(hWinEventHook, vEvent, hWnd)
         }
 
         sendCtrlAddTargetScan := ""
+        ; Scan shell controls only when taskbar placement did not already handle this activation.
         if (!taskbarExplorerMoveMade && (vWinClass == "#32770" || vWinClass == "CabinetWClass"))
             sendCtrlAddTargetScan := GetSendCtrlAddTargetScan(hWnd, vWinClass)
 
         initFocusedCtrl := initFocusedCtrlForWait
         ; Everything's direct native activation attempt needs no focused control.
         ; Skip focus polling so its search field remains untouched.
+        ; Poll missing focus only for routes that need it; new Everything windows retain the direct native path.
         if (!taskbarExplorerMoveMade && !(isFirstTrackedActivation && vWinProc == "Everything.exe")
          && initFocusedCtrl == "") {
             Loop, 99 {
                 sleep, 1
                 ControlGetFocus, initFocusedCtrl, ahk_id %hWnd%
+                ; Stop focus polling at the first concrete control rather than adding another activation delay.
                 if (initFocusedCtrl != "")
                     break
             }
@@ -3486,20 +3506,25 @@ OnWinActiveChange(hWinEventHook, vEvent, hWnd)
         ; New Explorer windows require a stable reported folder before the shared
         ; Details/content proof. Confirmed #32770 file dialogs normally do the same,
         ; but may use that proof alone when no folder-identity backend returns a path.
+        ; Exclude Run from file-dialog sizing after retaining its earlier placement and z-order handling.
         if (vWinClass == "#32770" && vWinTitle == "Run") {
             ; Keep Run's earlier placement/window-order handling, but do not classify it
             ; as a file dialog or send it Ctrl+NumpadAdd.
         }
+        ; Use confirmed file-dialog readiness before the Explorer and Everything activation routes below.
         else if (dialogKind == "file_dialog") {
             _RequestExplorerCtrlAdd(hWnd, vWinClass, initFocusedCtrl, 0, "", False, True , 0, True, False, True)
         }
+        ; Queue ordinary new-Explorer readiness only if taskbar placement did not already claim the window.
         else if (vWinClass == "CabinetWClass" && isFirstTrackedActivation && !taskbarExplorerMoveMade) {
             ; Use the normal readiness request only when taskbar placement did not claim this new Explorer window.
             _RequestExplorerCtrlAdd(hWnd, vWinClass, initFocusedCtrl, 0, "", False, True)
         }
+        ; Give a newly tracked Everything window its native sizing/retry route before ordinary alignment fallback.
         else if (isFirstTrackedActivation && vWinProc == "Everything.exe") {
             ; Allow more startup time; newer results-update requests can replace this retry.
             _TryAutoFitEverythingResultsColumnsWithRetry(hWnd, 100)
+        ; Otherwise, align normally only when taskbar placement did not already handle this activation.
         } else if (!taskbarExplorerMoveMade) {
             ; tooltip, sent to %initFocusedCtrl%
             SendCtrlAdd(hWnd, vWinClass, initFocusedCtrl
@@ -3510,10 +3535,12 @@ OnWinActiveChange(hWinEventHook, vEvent, hWnd)
         i := 1
         while (i <= prevActiveWindows.MaxIndex()) {
             checkID := prevActiveWindows[i]
+            ; Remove vanished windows while walking history so later activation checks do not retain stale handles.
             If !DllCall("user32\IsWindow", "Ptr", checkID, "Int")
                 prevActiveWindows.RemoveAt(i)
             Else
                 ++i
+            ; Stop history cleanup when a physical click arrives so activation bookkeeping does not delay that input.
             if (GetKeyState("Lbutton", "P")) {
                 break
             }
@@ -6855,16 +6882,19 @@ _ReorderWindowStackNoActivate(windows, selectedHwnd := 0) {
     static SWP_NOOWNERZORDER   := 0x0200
 
     reorderCount := windows.MaxIndex()
+    ; Reject an empty candidate stack before validation or any native z-order operation.
     if (!reorderCount) {
         _DebugTrace_AltTabZOrder("native_rejected", selectedHwnd, "reason=no_candidates")
         return False
     }
 
+    ; Limit the batch to four candidates before validating and replaying their relative order.
     if (reorderCount > 4)
         reorderCount := 4
 
     ; Do not alter the topmost band or begin a native reorder with a stale HWND.
     ; The caller retains the original activation route whenever this preflight fails.
+    ; Reject a stale or topmost selection before changing either window-order band.
     if (selectedHwnd && (!DllCall("user32\IsWindow", "ptr", selectedHwnd, "int") || IsAlwaysOnTop(selectedHwnd))) {
         _DebugTrace_AltTabZOrder("native_rejected", selectedHwnd, "reason=selected_stale_or_topmost")
         return False
@@ -6873,6 +6903,7 @@ _ReorderWindowStackNoActivate(windows, selectedHwnd := 0) {
     Loop, %reorderCount%
     {
         candidateHwnd := windows[A_Index]
+        ; Validate every candidate before the first move so a known bad handle cannot start a partial reorder.
         if (!candidateHwnd || !DllCall("user32\IsWindow", "ptr", candidateHwnd, "int") || IsAlwaysOnTop(candidateHwnd)) {
             _DebugTrace_AltTabZOrder("native_rejected", selectedHwnd, "reason=candidate_stale_or_topmost candidate=" . Format("0x{:X}", candidateHwnd))
             return False
@@ -6884,12 +6915,14 @@ _ReorderWindowStackNoActivate(windows, selectedHwnd := 0) {
     {
         candidateIndex := reorderCount - A_Index + 1
         candidateHwnd  := windows[candidateIndex]
+        ; Skip the selected window during other-window moves so it can be placed last at the front.
         if (selectedHwnd && candidateHwnd = selectedHwnd)
             continue
 
         moveResult := WinSetZOrderNoActivate(candidateHwnd, HWND_TOP, SWP_NOOWNERZORDER)
         moveErr := moveResult ? "n/a" : A_LastError
         _DebugTrace_AltTabZOrder("native_move", selectedHwnd, "candidate=" . Format("0x{:X}", candidateHwnd) . " role=other result=" . moveResult . " lastError=" . moveErr)
+        ; Stop at a failed candidate move before claiming that the desired order was established.
         if !moveResult
         {
             _DebugTrace_AltTabZOrder("native_move_failed", selectedHwnd, "candidate=" . Format("0x{:X}", candidateHwnd) . " error=" . moveErr)
@@ -6897,11 +6930,13 @@ _ReorderWindowStackNoActivate(windows, selectedHwnd := 0) {
         }
     }
 
+    ; Place an explicit selection after the other candidates so it becomes their frontmost member.
     if (selectedHwnd)
     {
         moveResult := WinSetZOrderNoActivate(selectedHwnd, HWND_TOP, SWP_NOOWNERZORDER)
         moveErr := moveResult ? "n/a" : A_LastError
         _DebugTrace_AltTabZOrder("native_move", selectedHwnd, "candidate=" . Format("0x{:X}", selectedHwnd) . " role=selected result=" . moveResult . " lastError=" . moveErr)
+        ; Reject failure to place the selection before building the expected-order verification list.
         if !moveResult
         {
             _DebugTrace_AltTabZOrder("native_move_failed", selectedHwnd, "candidate=selected error=" . moveErr)
@@ -6912,11 +6947,13 @@ _ReorderWindowStackNoActivate(windows, selectedHwnd := 0) {
     ; A successful SetWindowPos call can leave the candidate windows out of order.
     ; Check their relative z-order before skipping the callers' WinActivate path.
     expectedOrder := []
+    ; Put the explicit selection first in the expected result before adding its peers.
     if (selectedHwnd)
         expectedOrder.Push(selectedHwnd)
     Loop, %reorderCount%
     {
         candidateHwnd := windows[A_Index]
+        ; Add only other candidates here so the selected window is not duplicated in the expected order.
         if (candidateHwnd != selectedHwnd)
             expectedOrder.Push(candidateHwnd)
     }
@@ -6928,17 +6965,20 @@ _ReorderWindowStackNoActivate(windows, selectedHwnd := 0) {
         stackHwnd := stackCount%A_Index%
         for _, expectedHwnd in expectedOrder
         {
+            ; Collect matching candidates from live z-order before comparing that order with the requested one.
             if (stackHwnd = expectedHwnd) {
                 actualOrder.Push(stackHwnd)
                 break
             }
         }
+        ; Stop scanning the live stack once all expected candidates have been collected.
         if (actualOrder.Length() = expectedOrder.Length())
             break
     }
 
     for idx, expectedHwnd in expectedOrder
     {
+        ; Reject an order mismatch after all native moves, allowing the caller's original activation fallback.
         if (actualOrder[idx] != expectedHwnd) {
             _DebugTrace_AltTabZOrder("native_order_failed", selectedHwnd, "reason=relative_order")
             return False
@@ -7320,6 +7360,7 @@ Cycle() {
     WinGet, actId, ID, A
     WinGet, allWindows, List
 
+    ; Capture the starting window stack only for diagnostics, before cycling can change its order.
     if k_debugTraceAltTabZOrderEnabled {
         cycleStartStack := []
         Loop, %allWindows%
@@ -7332,6 +7373,7 @@ Cycle() {
         Critical On
         hwndID := allWindows%A_Index%
 
+        ; Apply monitor membership filtering only when multiple monitors make that distinction necessary.
         if (GetMonitorCount() > 1) {
             currentMonHasActWin := IsWindowOnDisplayNumber(hwndID, currentMon)
         }
@@ -7339,17 +7381,22 @@ Cycle() {
             currentMonHasActWin := True
         }
 
+        ; Keep off-monitor windows out before testing their switcher eligibility and minimized state.
         if (currentMonHasActWin) {
             ; If (!IsWindowElevated(hwndID) && IsAltTabWindow(hwndID)) {
+            ; Require an Alt-Tab-eligible window before adding it to the preview cycle.
             if (IsAltTabWindow(hwndID)) {
                 WinGet, state, MinMax, ahk_id %hwndID%
+                ; Exclude minimized windows from this visible-window cycle before selecting an initial preview.
                 if (state > -1) {
                     ValidWindows.push(hwndID)
                     GroupedWindows.push(hwndID)
 
+                    ; Preview the second eligible window as soon as it is found, before finishing the candidate scan.
                     if (GroupedWindows.MaxIndex() == 2) {
                         WinActivate, % "ahk_id " hwndID
                         cycleCount := 2
+                        ; Detect when that preview is still the original active window so the next candidate can serve as fallback.
                         if (hwndID == actId) {
                             failedSwitch := True
                         }
@@ -7359,10 +7406,12 @@ Cycle() {
                             WinGetPosEx(hwndID, wx, wy, ww, wh)
                             Overlay_ShowHole(wx, wy, ww, wh, k_Opacity,, 30)
 
+                            ; Finish if Alt was released during the first preview, before collecting more candidates.
                             If !GetKeyState("LAlt","P")
                                 Return 0
                         }
                     }
+                    ; Try the third candidate only when the second candidate failed to switch away from the original window.
                     if (GroupedWindows.MaxIndex() == 3 && failedSwitch) {
                         WinActivate, % "ahk_id " hwndID
                         cycleCount := 3
@@ -7371,9 +7420,11 @@ Cycle() {
                         WinGetPosEx(hwndID, wx, wy, ww, wh)
                         Overlay_ShowHole(wx, wy, ww, wh, k_Opacity,, 30)
 
+                        ; Finish if Alt was released during the fallback preview, before scanning more windows.
                         If !GetKeyState("LAlt","P")
                             Return 0
                     }
+                    ; Stop later candidate collection once Alt is released, rather than continuing an already-finished cycle.
                     If ((GroupedWindows.MaxIndex() > 3) && (!GetKeyState("LAlt","P"))) {
                         Critical, Off
                         Return 0
@@ -7384,6 +7435,7 @@ Cycle() {
     }
     Critical, Off
 
+    ; Reject a cycle without an alternative before accessing a selected slot or waiting for another Tab.
     if (GroupedWindows.length() <= 1) {
         tooltip, % "Only " GroupedWindows.length() " Window to Show..."
         sleep, 1000
@@ -7394,6 +7446,7 @@ Cycle() {
 
     KeyWait, Tab, U
 
+    ; Stop after Tab release if Alt is no longer held, before showing a persistent selection popup.
     If !GetKeyState("LAlt","P")
         Return 0
 
@@ -7403,9 +7456,11 @@ Cycle() {
 
     Loop
     {
+        ; Honor a mouse selection or cancellation before waiting for another cycling key.
         If LclickSelected || CanceledWinSwap
             break
 
+        ; Wait for another Tab only while the collected group still contains alternative windows.
         if (GroupedWindows.length() >= 2)
         {
             ; Each additional physical Tab press follows this execution sequence:
@@ -7424,18 +7479,24 @@ Cycle() {
             ; presses before it is copied and cleared remain only one pending advance.
             bufferedAdvance      := bufferedCycleAdvance
             bufferedCycleAdvance := False
+            ; Wait for a physical Tab only when popup drawing did not already buffer one.
             If !bufferedAdvance
                 KeyWait, Tab, D T0.1
 
+            ; Advance only after a buffered or freshly observed Tab press, before moving the preview overlay.
             if (bufferedAdvance || !ErrorLevel)
             {
+                ; Choose forward traversal first when Shift is released, before considering reverse traversal.
                 If !GetKeyState("LShift","P") {
+                    ; Wrap the forward selection at the final slot before activating the next window.
                     if (cycleCount == GroupedWindows.MaxIndex())
                         cycleCount := 1
                     Else
                         cycleCount += 1
                 }
+                ; Use reverse traversal only while physical Shift is held, after the forward case was excluded.
                 Else If GetKeyState("LShift","P") {
+                    ; Wrap the reverse selection at the first slot before activating the previous window.
                     if (cycleCount == 1)
                         cycleCount := GroupedWindows.MaxIndex()
                     Else
@@ -7495,9 +7556,11 @@ CycleAppWindows(activeProcessName, activeClass) {
         WinGetTitle, tit, ahk_id %hwndID%
         WinGet, mmState, MinMax, ahk_id %hwndID%
 
+        ; Separate minimized siblings first so they are appended after visible windows rather than previewed immediately.
         if (mmState == -1) {
             ; Windows classifies minimized windows using their pre-minimize rectangle.
             restoredMon := GetWindowDisplayNumber(hwndID)
+            ; Place each minimized sibling in the current-monitor phase before the other-monitor phase.
             if (restoredMon = currentMon)
                 CurrentMonitorMinimizedWindows.Push(hwndID)
             Else
@@ -7505,6 +7568,7 @@ CycleAppWindows(activeProcessName, activeClass) {
             continue
         }
 
+        ; Filter visible siblings by monitor only when more than one monitor exists.
         if (GetMonitorCount() > 1) {
             currentMonHasActWin := IsWindowOnDisplayNumber(hwndId, currentMon)
         }
@@ -7512,6 +7576,7 @@ CycleAppWindows(activeProcessName, activeClass) {
             currentMonHasActWin := True
         }
 
+        ; Collect only titled visible siblings on the chosen monitor before building the ordered cycle.
         if (currentMonHasActWin && tit != "")
             CurrentMonitorWindows.Push(hwndID)
     }
@@ -7520,11 +7585,13 @@ CycleAppWindows(activeProcessName, activeClass) {
     ; current-monitor sibling window instead of immediately restoring a minimized
     ; sibling from phases 2 or 3.
     for idx, grpHwndID in CurrentMonitorWindows {
+        ; Locate the active visible sibling before rotating that phase to start from it.
         if (grpHwndID = activeHwndID) {
             activeCurrentMonitorWindowIndex := idx
             break
         }
     }
+    ; Rotate the visible phase only when the active window was found; otherwise retain enumeration order.
     if (activeCurrentMonitorWindowIndex > 0) {
         ; Rebuild phase 1 starting from the active visible sibling window.
         ; This makes GroupedWindows[1] the active window, so the existing
@@ -7536,6 +7603,7 @@ CycleAppWindows(activeProcessName, activeClass) {
             ; to the front once we pass the end. The result is a rotated copy of
             ; CurrentMonitorWindows that preserves the original sibling order.
             reorderedIndex := activeCurrentMonitorWindowIndex + A_Index - 1
+            ; Wrap the rotated offset before indexing the original visible-window list.
             if (reorderedIndex > CurrentMonitorWindows.Length())
                 reorderedIndex := reorderedIndex - CurrentMonitorWindows.Length()
             GroupedWindows.Push(CurrentMonitorWindows[reorderedIndex])
@@ -7559,6 +7627,7 @@ CycleAppWindows(activeProcessName, activeClass) {
     Critical, Off
 
     numWindows := GroupedWindows.length()
+    ; Stop without a preview when the assembled phases contain no alternative window.
     if (numWindows <= 1) {
         Loop, 100 {
             Tooltip, Only %numWindows% Window(s) found!
@@ -7571,6 +7640,7 @@ CycleAppWindows(activeProcessName, activeClass) {
     gwHwndId := GroupedWindows[cycleCount] ; get ready to activate next window
 
     WinGet, mmState, MinMax, ahk_id %gwHwndId%
+    ; Remember a minimized first preview on multi-monitor setups before activation restores it.
     if (GetMonitorCount() > 1 && mmState == -1) {
         windowsToMinimize.push(GroupedWindows[cycleCount])
     }
@@ -7583,6 +7653,7 @@ CycleAppWindows(activeProcessName, activeClass) {
 
     KeyWait, ``, U
 
+    ; Finish if Alt was released while the cycle key was being released, before drawing the popup.
     If !GetKeyState("LAlt","P")
         Return 0
 
@@ -7591,6 +7662,7 @@ CycleAppWindows(activeProcessName, activeClass) {
     DrawWindowTitlePopup(gwHwndId, tits, pp)
 
     cycleCount++
+    ; Wrap the next candidate after advancing past the assembled phase list.
     if (cycleCount > numWindows) {
         cycleCount := 1
     }
@@ -7598,6 +7670,7 @@ CycleAppWindows(activeProcessName, activeClass) {
 
     Loop
     {
+        ; Honor mouse selection or cancellation before consuming another buffered cycling key.
         If LclickSelected || CanceledWinSwap
             break
 
@@ -7606,12 +7679,15 @@ CycleAppWindows(activeProcessName, activeClass) {
         ; checkpoints can be missed, and multiple presses can merge.
         bufferedAdvance      := bufferedCycleAdvance
         bufferedCycleAdvance := False
+        ; Wait for a new physical cycle key only when popup drawing did not already capture one.
         If !bufferedAdvance
             KeyWait, ``, D T0.1
 
+        ; Activate the next candidate only after an observed key press, before updating the overlay and popup.
         if (bufferedAdvance || !ErrorLevel)
         {
             WinGet, mmState, MinMax, ahk_id %gwHwndId%
+            ; Remember a minimized multi-monitor preview before activation so unselected previews can later be minimized again.
             if (GetMonitorCount() > 1 && mmState == -1) {
                 windowsToMinimize.push(gwHwndId)
             }
@@ -7629,6 +7705,7 @@ CycleAppWindows(activeProcessName, activeClass) {
             DrawWindowTitlePopup(gwHwndId, tits, pp)
 
             cycleCount++
+            ; Wrap the candidate after advancing so the next eligibility check reads a valid slot.
             if (cycleCount > numWindows) {
                 cycleCount := 1
             }
@@ -7640,8 +7717,10 @@ CycleAppWindows(activeProcessName, activeClass) {
                 ; Flattening the three phases into GroupedWindows means phase 3 can
                 ; legally contain minimized windows assigned to another monitor.
                 ; Only visible windows are still constrained to the current monitor.
+                ; Skip visible candidates that moved off the chosen monitor, while retaining minimized candidates from later phases.
                 if (mmState > -1 && !IsWindowOnDisplayNumber(gwHwndId, currentMon)) {
                     cycleCount++
+                    ; Wrap a skipped candidate before checking the next window's monitor membership.
                     if (cycleCount > numWindows)
                         cycleCount := 1
                     gwHwndId := GroupedWindows[cycleCount]
@@ -7656,11 +7735,13 @@ CycleAppWindows(activeProcessName, activeClass) {
     Loop, % windowsToMinimize.length()
     {
         tempId := windowsToMinimize[A_Index]
+        ; Re-minimize a restored preview only when it was not the user's final selected window.
         if (tempId != lastActWinID) {
             WinMinimize, ahk_id %tempId%
             sleep, 100
         }
         else {
+            ; Move the final restored selection only if it is still off the mouse monitor, before finishing the cycle.
             If !IsWindowOnDisplayNumber(tempId, currentMon) {
                 WinActivate, ahk_id %tempId%
                 Send, #+{Left}
@@ -7669,6 +7750,7 @@ CycleAppWindows(activeProcessName, activeClass) {
     }
 
     cycleCount := cycleCount - 1 ; correct for final increment of cycleCount++
+    ; Wrap the corrected return slot after undoing the loop's final increment.
     if (cycleCount <= 0)
         cycleCount := GroupedWindows.MaxIndex()
 
@@ -8803,6 +8885,7 @@ _MoveTaskbarExplorerSpawn(hWnd, clickX, clickY) {
     global k_taskbarExplorerSpawnMoveMsPerPixel
 
     ; Record entry so the trace distinguishes an uncalled placement helper from an animation failure.
+    ; Trace placement entry before monitor and taskbar geometry can reject the request.
     if (k_debugTraceTaskbarExplorerMoveEnabled)
         _DebugTrace_AppendTaskbarExplorerMove("placement entered hWnd=" . hWnd . " clickX=" . clickX . " clickY=" . clickY)
 
@@ -8810,8 +8893,10 @@ _MoveTaskbarExplorerSpawn(hWnd, clickX, clickY) {
     GetMonitorRectForMouse(clickX, clickY, False, monitorLeft, monitorTop, monitorRight, monitorBottom)
     GetMonitorRectForMouse(clickX, clickY, True, safeLeft, safeTop, safeRight, safeBottom)
 
+    ; Reject an empty work area before tightening its bounds around the taskbar.
     if (safeRight <= safeLeft || safeBottom <= safeTop) {
         ; Record invalid work-area geometry because it prevents this helper from requesting any animation.
+        ; Trace invalid initial bounds before returning without a placement request.
         if (k_debugTraceTaskbarExplorerMoveEnabled)
             _DebugTrace_AppendTaskbarExplorerMove("placement aborted hWnd=" . hWnd . " reason=invalid_initial_safe_bounds")
         return False
@@ -8820,6 +8905,7 @@ _MoveTaskbarExplorerSpawn(hWnd, clickX, clickY) {
     ; Only use the clicked monitor's taskbar when excluding its strip from the destination.
     taskbarEdge := ""
     taskbarHwnd := FindTaskbarAtPoint(clickX, clickY)
+    ; Inspect taskbar geometry only when the click resolved a taskbar window, before choosing its edge.
     if (taskbarHwnd) {
         WinGetPos, taskbarX, taskbarY, taskbarWidth, taskbarHeight, ahk_id %taskbarHwnd%
         ; Find the horizontal midpoint so the taskbar can be tied to the correct monitor and edge.
@@ -8829,8 +8915,10 @@ _MoveTaskbarExplorerSpawn(hWnd, clickX, clickY) {
         taskbarIsOnTargetMonitor := (taskbarCenterX >= monitorLeft && taskbarCenterX < monitorRight && taskbarCenterY >= monitorTop && taskbarCenterY < monitorBottom)
 
         ; Classify the edge and tighten the work area so the window cannot overlap the taskbar.
+        ; Classify a horizontal taskbar on the clicked monitor before considering the vertical-taskbar case.
         if (taskbarIsOnTargetMonitor && taskbarWidth >= taskbarHeight) {
             ; Compare against the monitor's vertical midpoint to distinguish its top and bottom edges.
+            ; Choose the top edge before the bottom-edge alternative, then tighten the corresponding safe boundary.
             if (taskbarCenterY < Floor((monitorTop + monitorBottom) / 2)) {
                 ; Move the safe top below the taskbar while preserving any stricter work-area boundary.
                 safeTop     := Max(safeTop, taskbarY + taskbarHeight)
@@ -8840,8 +8928,10 @@ _MoveTaskbarExplorerSpawn(hWnd, clickX, clickY) {
                 safeBottom  := Min(safeBottom, taskbarY)
                 taskbarEdge := "bottom"
             }
+        ; Otherwise classify a vertical taskbar only if it belongs to the target monitor.
         } else if (taskbarIsOnTargetMonitor) {
             ; Compare against the monitor's horizontal midpoint to distinguish its left and right edges.
+            ; Choose the left edge before the right-edge alternative, then tighten the corresponding safe boundary.
             if (taskbarCenterX < Floor((monitorLeft + monitorRight) / 2)) {
                 ; Move the safe left beyond the taskbar while preserving any stricter work-area boundary.
                 safeLeft    := Max(safeLeft, taskbarX + taskbarWidth)
@@ -8854,15 +8944,19 @@ _MoveTaskbarExplorerSpawn(hWnd, clickX, clickY) {
         }
     }
 
+    ; Reject an unclassified taskbar before calculating an edge-specific destination.
     if (taskbarEdge == "") {
         ; Record an unclassified taskbar because no edge-specific destination can be calculated.
+        ; Trace the missing-edge rejection before leaving placement without moving the window.
         if (k_debugTraceTaskbarExplorerMoveEnabled)
             _DebugTrace_AppendTaskbarExplorerMove("placement aborted hWnd=" . hWnd . " reason=taskbar_edge_not_found")
         return False
     }
 
+    ; Recheck usable space after excluding the taskbar, before restoring or measuring Explorer.
     if (safeRight <= safeLeft || safeBottom <= safeTop) {
         ; Record a taskbar-constrained work area with no usable space for the claimed Explorer window.
+        ; Trace the taskbar-constrained bounds rejection before any window geometry changes.
         if (k_debugTraceTaskbarExplorerMoveEnabled)
             _DebugTrace_AppendTaskbarExplorerMove("placement aborted hWnd=" . hWnd . " reason=invalid_taskbar_safe_bounds")
         return False
@@ -8871,12 +8965,15 @@ _MoveTaskbarExplorerSpawn(hWnd, clickX, clickY) {
     ; Restore before measuring movable geometry, then re-maximize after the move if needed.
     WinGet, windowState, MinMax, ahk_id %hWnd%
     wasMaximized := (windowState == 1)
+    ; Restore minimized or maximized state before measuring the normal window rectangle.
     if (windowState != 0)
         WinRestore, ahk_id %hWnd%
 
     WinGetPos, windowX, windowY, windowWidth, windowHeight, ahk_id %hWnd%
+    ; Reject unusable restored dimensions before clamping the size or computing a destination.
     if (windowWidth <= 0 || windowHeight <= 0) {
         ; Record missing Explorer dimensions because animation cannot operate on a zero-sized window.
+        ; Trace invalid window dimensions before returning without an animation.
         if (k_debugTraceTaskbarExplorerMoveEnabled)
             _DebugTrace_AppendTaskbarExplorerMove("placement aborted hWnd=" . hWnd . " reason=invalid_window_bounds")
         return False
@@ -8888,6 +8985,7 @@ _MoveTaskbarExplorerSpawn(hWnd, clickX, clickY) {
     windowHeight := Min(windowHeight, safeBottom - safeTop)
 
     ; Center along the clicked taskbar coordinate and attach the window to its inner edge.
+    ; Calculate top/bottom placement along the clicked X coordinate before the side-taskbar alternative.
     if (taskbarEdge == "top" || taskbarEdge == "bottom") {
         ; Center on the click and clamp X so the window remains within the safe horizontal bounds.
         targetX := Max(safeLeft, Min(clickX - Floor(windowWidth / 2), safeRight - windowWidth))
@@ -8902,9 +9000,12 @@ _MoveTaskbarExplorerSpawn(hWnd, clickX, clickY) {
 
     ; A restored maximized window is already running Explorer's own transition. Place it once,
     ; then re-maximize so a second scripted animation does not compete with that transition.
+    ; Place previously maximized windows directly before considering animation, avoiding a second scripted transition.
     if (wasMaximized) {
+        ; Recheck a restored maximized window's existence immediately before direct placement.
         if !DllCall("IsWindow", "Ptr", hWnd) {
             ; Record a closed Explorer window because it cannot be placed or re-maximized.
+            ; Trace a closed-window rejection before the direct placement or re-maximize steps.
             if (k_debugTraceTaskbarExplorerMoveEnabled)
                 _DebugTrace_AppendTaskbarExplorerMove("placement aborted hWnd=" . hWnd . " reason=maximized_window_closed")
             return False
@@ -8912,6 +9013,7 @@ _MoveTaskbarExplorerSpawn(hWnd, clickX, clickY) {
         WinMove, ahk_id %hWnd%, , %targetX%, %targetY%, %windowWidth%, %windowHeight%
         _CompleteTaskbarExplorerSpawn(hWnd, True)
         ; Record the direct placement path used only after restoring a maximized Explorer window.
+        ; Trace direct completion only after placement and its completion handling have run.
         if (k_debugTraceTaskbarExplorerMoveEnabled)
             _DebugTrace_AppendTaskbarExplorerMove("placement completed hWnd=" . hWnd . " mode=maximized_direct")
         return True
@@ -8944,6 +9046,7 @@ _MoveTaskbarExplorerSpawn(hWnd, clickX, clickY) {
     completionCallback := Func("_CompleteTaskbarExplorerSpawn").Bind(hWnd, False)
 
     ; Record the fully calculated animation request before beginning the exclusive taskbar movement.
+    ; Trace the fully calculated destination before starting the exclusive movement operation.
     if (k_debugTraceTaskbarExplorerMoveEnabled)
         _DebugTrace_AppendTaskbarExplorerMove("placement request hWnd=" . hWnd . " start=(" . windowX
             . "," . windowY . "," . windowWidth . "," . windowHeight . ") target=(" . targetX
@@ -8963,6 +9066,7 @@ _MoveTaskbarExplorerSpawn(hWnd, clickX, clickY) {
                                             , k_taskbarExplorerSpawnMoveFrameIntervalMs
                                             , k_taskbarExplorerSpawnHoverStopFrames)
     ; Record whether the exclusive move accepted the request so a failed placement is not mistaken for a completed animation.
+    ; Trace acceptance only after the exclusive movement helper returns its result.
     if (k_debugTraceTaskbarExplorerMoveEnabled)
         _DebugTrace_AppendTaskbarExplorerMove("placement registration hWnd=" . hWnd . " accepted=" . moveAccepted)
     return moveAccepted
@@ -9046,19 +9150,23 @@ ExplorerHitTestType() {
 
     CoordMode, Mouse, Screen
     MouseGetPos, x, y, winHwnd, ctrlNN
+    ; Reject a missing mouse-target window before asking for its class or accessibility object.
     if (!winHwnd)
         return "other"
 
     WinGetClass, cls, ahk_id %winHwnd%
+    ; Reject unsupported window classes before performing shell-specific accessibility hit testing.
     if (cls != "CabinetWClass" && cls != "ExplorerWClass" && cls != "#32770" && cls != "Progman" && cls != "ProgMan" && cls != "WorkerW")
         return "other"
 
     ; Get MSAA object under cursor
     childId := 0
     acc := Acc_ObjectFromPoint(childId, x, y)
+    ; Stop an unavailable accessibility hit before reading its role or walking parents.
     if !IsObject(acc)
         return "other"
 
+    ; Resolve an accessibility child identifier before collecting the role chain used for classification.
     if (childId > 0)
         acc := Acc_CreateChildRef(acc, childId)
 
@@ -9068,6 +9176,7 @@ ExplorerHitTestType() {
     cur := acc
 
     Loop, 8 {
+        ; Stop at the end of the parent chain before reading a role from a missing object.
         if !IsObject(cur)
             break
         r := Explorer__GetRoleNum(cur)
@@ -9081,6 +9190,7 @@ ExplorerHitTestType() {
         }
     }
 
+    ; Reject an empty role chain before reading its first role or testing classification precedence.
     if (roles.Length() = 0)
         return "other"
 
@@ -9090,8 +9200,10 @@ ExplorerHitTestType() {
     hasToolbar     := False
 
     for i, r in roles {
+        ; Remember navigation-tree ancestry before applying the tree-versus-file-list distinction below.
         if (r = ROLE_SYSTEM_OUTLINEITEM)
             hasOutlineItem := true
+        ; Remember toolbar ancestry after ruling out an outline role for this ancestor.
         else if (r = ROLE_SYSTEM_TOOLBAR)
             hasToolbar := true
     }
@@ -9100,24 +9212,30 @@ ExplorerHitTestType() {
     ; Modern shell views can sometimes expose actual file/folder items as OUTLINEITEM
     ; too, especially through SysListView-based desktop/file views. Treat OUTLINEITEM
     ; as navigation-tree only when the underlying control is not a list view.
+    ; Prefer the navigation-tree interpretation only outside native lists, before direct item-role checks.
     if (hasOutlineItem && !InStr(ctrlNN, "SysListView32", True))
         return "navTreeItem"
 
+    ; Treat a remaining outline-role hit as a file item after the navigation-tree case was excluded.
     if (startRole = ROLE_SYSTEM_OUTLINEITEM)
         return "item"
 
     ; --- Direct checks on the object under cursor ---
+    ; Recognize list background before testing individual item and column-header roles.
     if (startRole = ROLE_SYSTEM_LIST)
         return "blank"
 
+    ; Recognize a list item after excluding a list-background hit.
     if (startRole = ROLE_SYSTEM_LISTITEM)
         return "item"
 
+    ; Recognize a column header before trying the less-specific toolbar breadcrumb heuristic.
     if (startRole = ROLE_SYSTEM_COLUMNHEADER)
         return "columnHeader"
 
     ; --- Breadcrumb / address bar (heuristic) ---
     ; Typically a PUSHBUTTON / LINK / SEPARATOR on a toolbar above the list.
+    ; Use the breadcrumb heuristic only after direct list/item/header roles did not match.
     if (hasToolbar
         && (startRole = ROLE_SYSTEM_PUSHBUTTON
          || startRole = ROLE_SYSTEM_LINK
@@ -9476,6 +9594,7 @@ _ResolveDialogItemsViewByPoint(dlgHwnd, ByRef itemsEl, transactionTimeout, uiaDe
     resolutionReason := ""
     itemsEl          := ""
 
+    ; Initialize UI Automation only when missing, before using either the cached or screen-point route.
     if (!IsObject(UIA)) {
         try
             UIA := UIA_Interface()
@@ -9483,26 +9602,33 @@ _ResolveDialogItemsViewByPoint(dlgHwnd, ByRef itemsEl, transactionTimeout, uiaDe
             UIA := ""
     }
 
+    ; Stop if initialization failed before any element lookup can use an unavailable UIA interface.
     if !IsObject(UIA) {
         resolutionReason := "uia_unavailable"
         return false
     }
 
+    ; Require a dialog handle before consulting its cache or calculating screen probe points.
     if (!dlgHwnd) {
         resolutionReason := "dialog_hwnd_unavailable"
         return false
     }
+    ; Normalize a nonpositive transaction limit before deriving a usable lookup deadline.
     if (transactionTimeout <= 0)
         transactionTimeout := 1
+    ; Create a deadline only when none was supplied, preserving a caller's tighter shared budget.
     if (!uiaDeadlineTick)
         uiaDeadlineTick := A_TickCount + transactionTimeout
 
     items             := ""
     resolvedFromCache := False
 
+    ; Try a recent cache entry for this same dialog before performing new point probes.
     if (useCachedItems && c_cachedItemsDlgHwnd = dlgHwnd && (A_TickCount - c_cachedItemsTick) <= k_cachedItemsTtlMs && IsObject(c_cachedItemsEl)) {
+        ; Read cached-element identity only while the shared UIA budget still permits the query.
         if (_ApplyExplorerUIABudget(uiaDeadlineTick, transactionTimeout)) {
             info := SafeUIA_GetElementSnapshot(c_cachedItemsEl, "className|controlType|name")
+            ; Accept the cached element only if it still identifies an Items View, before skipping fresh discovery.
             if (info.className = "UIItemsView" || (info.controlType = 50008 && info.name = "Items View")) {
                 items := c_cachedItemsEl
                 resolvedFromCache := True
@@ -9510,8 +9636,10 @@ _ResolveDialogItemsViewByPoint(dlgHwnd, ByRef itemsEl, transactionTimeout, uiaDe
         }
     }
 
+    ; Probe the dialog's screen points only after no usable cached Items View was accepted.
     if !IsObject(items) {
         WinGetPos, wx, wy, ww, wh, ahk_id %dlgHwnd%
+        ; Reject unavailable dialog dimensions before converting proportional probes to screen coordinates.
         if (ww <= 0 || wh <= 0) {
             resolutionReason := "dialog_rect_unavailable"
             return false
@@ -9524,20 +9652,25 @@ _ResolveDialogItemsViewByPoint(dlgHwnd, ByRef itemsEl, transactionTimeout, uiaDe
                 py := wy + (wh * p[2] // 100)
 
                 el := UIA_SafeElementFromPoint_(px, py, transactionTimeout, uiaDeadlineTick)
+                ; Skip an unavailable point hit before walking its ancestors for an Items View.
                 if !IsObject(el)
                     continue
 
                 items := UIA_WalkUpToUIItemsView_(el, uiaDeadlineTick, transactionTimeout)
+                ; Stop the current probe list as soon as an Items View is found.
                 if IsObject(items)
                     break
             }
 
+            ; Skip the fallback probe list once the primary list has already resolved the view.
             if IsObject(items)
                 break
         }
     }
 
+    ; Report discovery failure only after the cache and all permitted point probes have failed.
     if !IsObject(items) {
+        ; Distinguish an exhausted budget from a completed search miss before returning the failure reason.
         if (A_TickCount >= uiaDeadlineTick)
             resolutionReason := "uia_budget_exhausted_during_point_lookup"
         else
@@ -9688,6 +9821,7 @@ _ResolveDialogItemsViewFromNativeControls(dlgHwnd
     resolvedCtrlNN   := ""
     resolvedCtrlHwnd := 0
     ; A live dialog root is required because every candidate ClassNN and HWND is resolved beneath it.
+    ; Reject a missing dialog root before scanning child controls or choosing a preferred recipient.
     if (!dlgHwnd) {
         resolutionReason := "dialog_hwnd_unavailable"
         return false
@@ -9704,6 +9838,7 @@ _ResolveDialogItemsViewFromNativeControls(dlgHwnd
     candidateCtrlNNs := []
     seenCtrlNNs      := {}
     ; Put the preferred control first so the shortest UIA budget is spent on the most likely Items View.
+    ; Queue the preferred file panel first so limited UIA time is spent on the strongest candidate.
     if (preferredCtrlNN != "") {
         candidateCtrlNNs.Push(preferredCtrlNN)
         seenCtrlNNs[preferredCtrlNN] := True
@@ -9712,6 +9847,7 @@ _ResolveDialogItemsViewFromNativeControls(dlgHwnd
     ; DirectUI control numbers already recognized by ChooseSendCtrlAddTarget().
     for ctrlIndex, candidateCtrlNN in StrSplit(targetScan.sysListCtrls, A_Space)
     {
+        ; Skip empty or already queued native-list names before adding lower-priority candidates.
         if (candidateCtrlNN = "" || seenCtrlNNs.HasKey(candidateCtrlNN))
             continue
 
@@ -9720,6 +9856,7 @@ _ResolveDialogItemsViewFromNativeControls(dlgHwnd
     }
     for ctrlIndex, candidateCtrlNN in ["DirectUIHWND2", "DirectUIHWND3", "DirectUIHWND4", "DirectUIHWND6", "DirectUIHWND8"]
     {
+        ; Queue a known DirectUI number only if present and not already preferred, preserving discovery priority.
         if (!InStr(A_Space . targetScan.directCtrls . A_Space, A_Space . candidateCtrlNN . A_Space, True) || seenCtrlNNs.HasKey(candidateCtrlNN))
             continue
 
@@ -9730,6 +9867,7 @@ _ResolveDialogItemsViewFromNativeControls(dlgHwnd
     ; candidateCount still describes the complete native scan for diagnostics.
     for ctrlIndex, candidateCtrlNN in StrSplit(targetScan.directCtrls, A_Space)
     {
+        ; Append only unseen nonempty DirectUI names after the known control-number priorities.
         if (candidateCtrlNN = "" || seenCtrlNNs.HasKey(candidateCtrlNN))
             continue
 
@@ -9739,6 +9877,7 @@ _ResolveDialogItemsViewFromNativeControls(dlgHwnd
 
     ; Report the full native candidate count so diagnostics can distinguish discovery from UIA failure.
     candidateCount := candidateCtrlNNs.Length()
+    ; Stop when native discovery found no candidate, before reserving a UIA sub-budget.
     if (!candidateCount) {
         resolutionReason := "native_candidates_unavailable"
         return false
@@ -9746,6 +9885,7 @@ _ResolveDialogItemsViewFromNativeControls(dlgHwnd
 
     ; Honor the caller's shared deadline so this preferred native lookup cannot starve the point fallback.
     remainingMs := uiaDeadlineTick ? uiaDeadlineTick - A_TickCount : transactionTimeout
+    ; Honor an expired shared budget before starting even the preferred native-subtree lookup.
     if (remainingMs <= 0) {
         resolutionReason := "uia_budget_exhausted_before_native_lookup"
         return false
@@ -9755,6 +9895,7 @@ _ResolveDialogItemsViewFromNativeControls(dlgHwnd
     nativeBudgetMs     := Min(60, Max(1, remainingMs // 2))
     nativeDeadlineTick := A_TickCount + nativeBudgetMs
     ; Never extend a locally calculated deadline beyond the request's absolute UIA deadline.
+    ; Cap the native sub-deadline to the supplied absolute deadline before probing any candidates.
     if (uiaDeadlineTick)
         nativeDeadlineTick := Min(nativeDeadlineTick, uiaDeadlineTick)
 
@@ -9767,11 +9908,13 @@ _ResolveDialogItemsViewFromNativeControls(dlgHwnd
         ; Convert the ClassNN into a native HWND because the UIA search must be scoped to a concrete subtree.
         ControlGet, candidateHwnd, Hwnd,, %candidateCtrlNN%, ahk_id %dlgHwnd%
         ; Skip controls destroyed during dialog reconstruction instead of querying UIA with a stale HWND.
+        ; Skip destroyed candidate controls before resolving a UIA root for their handles.
         if (!candidateHwnd || !DllCall("user32\IsWindow", "Ptr", candidateHwnd, "Int"))
             continue
 
         ; Reject an unexpected reused ClassNN so only known file-panel control families authorize readiness.
         candidateClass := GetClassName(candidateHwnd)
+        ; Reject reused ClassNNs of another family before searching their accessibility subtree.
         if (SubStr(candidateClass, 1, 13) != "SysListView32" && SubStr(candidateClass, 1, 12) != "DirectUIHWND")
             continue
 
@@ -9780,6 +9923,7 @@ _ResolveDialogItemsViewFromNativeControls(dlgHwnd
         failureStage := ""
         rootSnapshot := ""
         items := FindExplorerItemsViewElement(candidateHwnd, transactionTimeout, nativeDeadlineTick , failureStage, rootSnapshot)
+        ; Return a proven Items View immediately, before spending the remaining budget on another candidate.
         if IsObject(items) {
             ; Return the resolved element plus its native source so later traces can explain the successful path.
             itemsEl          := items
@@ -9793,6 +9937,7 @@ _ResolveDialogItemsViewFromNativeControls(dlgHwnd
             , candidateClass, candidateCount, attemptedCount, failureStage, rootSnapshot)
 
         ; Stop immediately when the native sub-budget expires so the caller retains its fallback opportunity.
+        ; Stop the native candidate loop when its sub-budget expires so the caller retains fallback time.
         if (A_TickCount >= nativeDeadlineTick)
             break
     }
@@ -9840,30 +9985,37 @@ ResolveExplorerItemsView( targetHwndID                           ; Top-level Exp
     ; Default the optional target hint to unused until validation proves whether it was resolved, invalid, or missed.
     preferredTargetState := "unused"
 
+    ; Reject a missing host before initializing UIA or choosing a class-specific discovery route.
     if (!targetHwndID) {
         resolutionReason := "target_hwnd_unavailable"
         return false
     }
+    ; Normalize the transaction limit before deriving any request-local deadline.
     if (transactionTimeout <= 0)
         transactionTimeout := 1
+    ; Supply a deadline only when the caller did not already impose an absolute one.
     if (!uiaDeadlineTick)
         uiaDeadlineTick := A_TickCount + transactionTimeout
 
+    ; Initialize UIA on demand before trying any native-scoped or fallback accessibility search.
     if !IsObject(UIA) {
         try
             UIA := UIA_Interface()
         catch e
             UIA := ""
     }
+    ; Stop failed UIA initialization before selecting a discovery path that needs it.
     if !IsObject(UIA) {
         resolutionReason := "uia_unavailable"
         return false
     }
 
     WinGetClass, targetClass, ahk_id %targetHwndID%
+    ; Use modern Explorer's native-file-panel-first discovery before the older Explorer or dialog routes.
     if (targetClass = "CabinetWClass") {
         nativeReason          := ""
         nativeLookupStartTick := A_TickCount
+        ; Return a native-scoped Explorer Items View before attempting the broader window-root fallback.
         if (_ResolveCabinetItemsViewFromNativeControl(targetHwndID
                                                     , itemsEl
                                                     , transactionTimeout
@@ -9888,6 +10040,7 @@ ResolveExplorerItemsView( targetHwndID                           ; Top-level Exp
         return IsObject(itemsEl)
     }
 
+    ; Use window-root discovery for the older Explorer class after the modern Explorer route did not apply.
     if (targetClass = "ExplorerWClass") {
         windowLookupStartTick := A_TickCount
         itemsEl               := FindExplorerItemsViewElement(targetHwndID , transactionTimeout, uiaDeadlineTick)
@@ -9899,6 +10052,7 @@ ResolveExplorerItemsView( targetHwndID                           ; Top-level Exp
         return IsObject(itemsEl)
     }
 
+    ; Reject other window classes before entering common-dialog-specific discovery.
     if (targetClass != "#32770") {
         resolutionReason := "unsupported_window_class=" . targetClass
         return false
@@ -9906,13 +10060,16 @@ ResolveExplorerItemsView( targetHwndID                           ; Top-level Exp
 
     ; Revalidate a prior #32770 probe's native HWND/ClassNN before resolving a
     ; new UIA object. Failure falls through to the complete candidate scan.
+    ; Try a retained dialog target before rebuilding the full native candidate list.
     if IsObject(preferredTarget) {
         preferredTargetState     := "invalid"
         validatedPreferredCtrlNN := _ValidateResolvedCtrlAddTarget(targetHwndID, preferredTarget)
+        ; Search the preferred target only after its live window/control identity has been revalidated.
         if (validatedPreferredCtrlNN != "") {
             preferredTargetState     := "miss"
             preferredLookupStartTick := A_TickCount
             preferredLookupBudgetMs  := Min(transactionTimeout, 50)
+            ; Constrain the preferred search by the shared deadline before issuing its UIA query.
             if (uiaDeadlineTick)
                 preferredLookupBudgetMs := Min(preferredLookupBudgetMs, Max(1, uiaDeadlineTick - A_TickCount))
 
@@ -9928,6 +10085,7 @@ ResolveExplorerItemsView( targetHwndID                           ; Top-level Exp
                                                     , preferredFailureStage
                                                     , preferredRootSnapshot)
             preferredLookupElapsedMs := A_TickCount - preferredLookupStartTick
+            ; Return a successful preferred-target search before native scanning and proportional point probing.
             if IsObject(itemsEl) {
                 preferredTargetState := "hit"
                 resolver             := "preferred_native"
@@ -9946,6 +10104,7 @@ ResolveExplorerItemsView( targetHwndID                           ; Top-level Exp
     }
 
     nativeReason := ""
+    ; Try the complete dialog native-control route after a preferred hint was absent, invalid, or missed.
     if (_ResolveDialogItemsViewFromNativeControls(targetHwndID
                                                 , itemsEl
                                                 , transactionTimeout
@@ -9960,6 +10119,7 @@ ResolveExplorerItemsView( targetHwndID                           ; Top-level Exp
     }
 
     pointReason := ""
+    ; Use proportional point probing only after the preferred and native-scoped dialog routes failed.
     if (_ResolveDialogItemsViewByPoint(targetHwndID, itemsEl
         , transactionTimeout, uiaDeadlineTick, useCachedDialogItems
         , pointReason)) {
@@ -10099,24 +10259,29 @@ UIA_FindFirstByControlTypeAndNameAny_(rootEl, ctlTypeId, wantName) {
     static UIA_ControlTypePropertyId := 30003
     static UIA_NamePropertyId := 30005
 
+    ; Reject a missing root before building property conditions or starting a descendant search.
     if !IsObject(rootEl)
         return false
+    ; Require both requested type and name before constructing a lookup key or search conditions.
     if (ctlTypeId = "" || wantName = "")
         return false
 
     modeKey := ctlTypeId . "|" . wantName
     preferredMode := c_preferredFindModeByKey.HasKey(modeKey) ? c_preferredFindModeByKey[modeKey] : ""
     modeOrder := []
+    ; Try the previously successful search mode first before appending the normal fallback order.
     if (preferredMode != "")
         modeOrder.Push(preferredMode)
     for modeIndex, mode in ["condition", "name"]
     {
+        ; Append only the other modes so the preferred search is not executed twice.
         if (mode != preferredMode)
             modeOrder.Push(mode)
     }
 
     for modeIndex, mode in modeOrder
     {
+        ; Build a combined type/name condition when this mode's turn arrives in the retained preference order.
         if (mode = "condition")
         {
             condAnd := ""
@@ -10131,6 +10296,7 @@ UIA_FindFirstByControlTypeAndNameAny_(rootEl, ctlTypeId, wantName) {
             catch
                 condName := ""
 
+            ; Combine conditions only after both individual property conditions were created successfully.
             if (IsObject(condType) && IsObject(condName))
             {
                 try
@@ -10138,6 +10304,7 @@ UIA_FindFirstByControlTypeAndNameAny_(rootEl, ctlTypeId, wantName) {
                 catch
                     condAnd := ""
 
+                ; Search by the combined condition only after its construction succeeded.
                 if IsObject(condAnd)
                 {
                     found := ""
@@ -10146,6 +10313,7 @@ UIA_FindFirstByControlTypeAndNameAny_(rootEl, ctlTypeId, wantName) {
                     catch
                         found := ""
 
+                    ; Cache condition-mode success and return immediately before trying another search mode.
                     if IsObject(found) {
                         c_preferredFindModeByKey[modeKey] := "condition"
                         return true
@@ -10153,6 +10321,7 @@ UIA_FindFirstByControlTypeAndNameAny_(rootEl, ctlTypeId, wantName) {
                 }
             }
         }
+        ; Use the name-search mode only at its assigned fallback/preferred slot after the condition branch was excluded.
         else if (mode = "name")
         {
             found2 := ""
@@ -10161,8 +10330,10 @@ UIA_FindFirstByControlTypeAndNameAny_(rootEl, ctlTypeId, wantName) {
             catch
                 found2 := ""
 
+            ; Check control type only after the name lookup returned an element.
             if IsObject(found2) {
                 info := SafeUIA_GetElementSnapshot(found2, "controlType")
+                ; Accept a name match only after its type also matches, before caching this mode as successful.
                 if (info.controlType = ctlTypeId) {
                     c_preferredFindModeByKey[modeKey] := "name"
                     return true
@@ -10472,6 +10643,7 @@ ExplorerClickClassify(xPos, yPos, winCtrlNN, ByRef readStatus := "", probeMs := 
     static headerItemCtlId := 0
 
     readStatus := "non_header"
+    ; Initialize header type identifiers once before comparing any hit or ancestor against them.
     if (!headerCtlId || !headerItemCtlId) {
         try {
             headerCtlId     := UIA.ControlTypeId("Header")
@@ -10482,15 +10654,19 @@ ExplorerClickClassify(xPos, yPos, winCtrlNN, ByRef readStatus := "", probeMs := 
         }
     }
 
+    ; Reject controls outside the DirectUI family before spending time on an accessibility hit query.
     if !InStr(winCtrlNN, "DirectUIHWND", True)
         return "other"
+    ; Stop an expired retry before issuing the initial UIA point query.
     if (deadlineTick && A_TickCount >= deadlineTick) {
         readStatus := "retry_budget_exhausted"
         return "unknown"
     }
+    ; Limit the initial point probe to remaining retry time before contacting the provider.
     if deadlineTick
         probeMs := Min(probeMs, Max(1, deadlineTick - A_TickCount))
     hitEl := SafeUIA_ElementFromPoint(xPos, yPos, "", probeMs, probeMs, False)
+    ; Return unknown for an unavailable point hit before attempting ancestor classification.
     if !IsObject(hitEl) {
         readStatus := "point_unavailable"
         return "unknown"
@@ -10502,39 +10678,49 @@ ExplorerClickClassify(xPos, yPos, winCtrlNN, ByRef readStatus := "", probeMs := 
     walkEl     := hitEl
     depth      := 0
     while (IsObject(walkEl) && depth < 18) {
+        ; Recheck the deadline before each ancestor read so expired retries do not start another provider query.
         if (deadlineTick && A_TickCount >= deadlineTick) {
             readStatus := "retry_budget_exhausted"
             return "unknown"
         }
         info := SafeUIA_GetElementSnapshot(walkEl, "autoId|className|controlType", propertiesRead)
+        ; Remember incomplete property reads before considering any later blank-background conclusion.
         if (!propertiesRead || (info.className == "" && info.controlType == ""))
             readFailed := True
+        ; Prefer positive header evidence immediately, before item and Items View ancestry can classify this hit differently.
         if ((depth < 12 && info.className = "UIColumnHeader")
          || (depth < 16 && (info.controlType = headerItemCtlId || info.controlType = headerCtlId))) {
             readStatus := "header"
             return "header"
         }
+        ; Retain positive item evidence while continuing upward to give a nearby header precedence.
         if (!itemFound && (info.className = "UIItem" || (depth = 0 && info.autoId = "System.ItemNameDisplay")))
             itemFound := True
+        ; Retain background ancestry as a candidate rather than returning before item/header checks finish.
         if (!blankFound && info.className = "UIItemsView")
             blankFound := True
+        ; Recheck elapsed budget after the property read before starting another parent query.
         if (deadlineTick && A_TickCount >= deadlineTick) {
             readStatus := "retry_budget_exhausted"
             return "unknown"
         }
         walkEl := ExplorerClickClassify_GetParentTW(walkEl, parentRead)
+        ; Remember a failed parent query so incomplete ancestry cannot later prove blank space.
         if !parentRead
             readFailed := True
         depth++
     }
+    ; Prefer positive item evidence after the header search, even when less-specific ancestry was also observed.
     if itemFound {
         readStatus := "item"
         return "item"
     }
+    ; Return unknown for failed or truncated ancestry before accepting the weaker background candidate.
     if (readFailed || IsObject(walkEl)) {
         readStatus := readFailed ? "property_or_parent_read_failed" : "ancestry_limit"
         return "unknown"
     }
+    ; Accept blank space only after excluding headers, items, failed reads, and an incomplete ancestor walk.
     if blankFound {
         readStatus := "blank"
         return "blank"
@@ -11158,8 +11344,7 @@ _DebugTrace_ExplorerCtrlAddSendContext(hwnd, phase, requestId) {
                 continue
             shellBrowser := 0
             try {
-                shellBrowser := ComObjQuery(shellWin, "{000214E2-0000-0000-C000-000000000046}"
-                    , "{000214E2-0000-0000-C000-000000000046}")
+                shellBrowser := ComObjQuery(shellWin, "{000214E2-0000-0000-C000-000000000046}", "{000214E2-0000-0000-C000-000000000046}")
                 if (!shellBrowser) {
                     snapshotStatus := "shell_browser_unavailable"
                     continue
@@ -11434,9 +11619,9 @@ _ScheduleExplorerCtrlAddNavigationWait(requestId, delayMs) {
         currentGeneration := explorerNavigationStates.HasKey(targetHwnd)
             ? explorerNavigationStates[targetHwnd].generation
             : 0
-        eventPending := currentGeneration != explorerCtrlAddRequestNavigationGeneration
+        eventPending                                    := currentGeneration != explorerCtrlAddRequestNavigationGeneration
         explorerCtrlAddRequestWaitingForNavigationEvent := !eventPending
-        effectiveDelayMs := eventPending ? 1 : delayMs
+        effectiveDelayMs                                := eventPending ? 1 : delayMs
         SetTimer, RunExplorerCtrlAddWhenReady, % -effectiveDelayMs
     }
     Critical, Off
@@ -11464,8 +11649,8 @@ _TryGetExplorerNavigationEventPath(hwnd, previousGeneration, ByRef eventGenerati
         if (navigationState.generation != previousGeneration
          && navigationState.HasKey("eventPathGeneration")
          && navigationState.eventPathGeneration = navigationState.generation) {
-            eventGeneration := navigationState.eventPathGeneration
-            eventPath := navigationState.eventPath
+            eventGeneration        := navigationState.eventPathGeneration
+            eventPath              := navigationState.eventPath
             eventPathActiveTabHwnd := navigationState.eventPathActiveTabHwnd
         }
     }
@@ -11513,7 +11698,8 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
     global explorerNavigationStates
 
     eventDispatchPtr := 0
-    try eventDispatchPtr := ComObjValue(pDisp)
+    try
+        eventDispatchPtr := ComObjValue(pDisp)
     catch
         eventDispatchPtr := 0
 
@@ -11522,8 +11708,10 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
     eventHwnd := 0
     observerActiveTabHwnd := 0
     observerMatched := False
+    ; Try retained dispatch identity first because it can identify the event's originating Explorer tab.
     if (eventDispatchPtr) {
         for _, observer in explorerNavigationObservers {
+            ; Accept a dispatch match before falling back to a host HWND that cannot prove tab identity.
             if (observer.dispatchPtr = eventDispatchPtr) {
                 eventHwnd := observer.hwnd
                 observerActiveTabHwnd := observer.activeTabHwnd
@@ -11535,12 +11723,16 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
 
     ; Some Explorer builds expose only an HWND on pDisp. It can safely wake the
     ; correct host, but it does not prove which retained tab supplied url.
+    ; Use the event object's HWND only when no retained dispatch observer identified the host.
     if (!eventHwnd) {
-        try eventHwnd := pDisp.HWND
+        try
+            eventHwnd := pDisp.HWND
         catch
             eventHwnd := 0
+        ; Normalize a valid event HWND to its top-level host before matching requests or width state.
         if (eventHwnd && DllCall("user32\IsWindow", "Ptr", eventHwnd, "Int")) {
             rootHwnd := DllCall("user32\GetAncestor", "Ptr", eventHwnd, "UInt", 2, "Ptr")
+            ; Replace the child HWND only after a root ancestor was actually obtained.
             if (rootHwnd)
                 eventHwnd := rootHwnd
         }
@@ -11548,16 +11740,20 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
 
     ; A proven event host can wake the block watcher independently of alignment requests.
     ; An unknown initial baseline is still being captured or retried by its fallback timer.
+    ; Wake the matching manual-width block watcher before handling any separate alignment request.
     if (eventHwnd && eventHwnd == disableSendCtrlHwnd && columnAutoAlignBlockFolder != "")
         SetTimer, _WatchColumnAutoAlignBlock, -1
 
     ; Retain the existing last-resort wake-up for builds that expose neither
     ; dispatch identity nor HWND; never use this fallback to accept url.
+    ; Use the pending request's host only as a last-resort wake target, without treating its URL as proven.
     if (!eventHwnd && explorerCtrlAddRequestUsesNavigationEvents && explorerCtrlAddRequestClass == "CabinetWClass")
         eventHwnd := explorerCtrlAddRequestHwnd
+    ; Stop an unidentified host before updating navigation generations or request state.
     if (!eventHwnd)
         return
     columnState := _ColumnWidthCacheState()
+    ; Invalidate and reseed cached widths for this host before publishing its new navigation generation.
     if ((IsObject(columnState.snapshot) && columnState.snapshot.hwnd == eventHwnd)
         || (IsObject(columnState.target) && columnState.target.hwnd == eventHwnd)) {
         _InvalidateColumnWidthCache(True, "navigation")
@@ -11565,26 +11761,27 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
     }
 
     candidateRequestId := explorerCtrlAddRequestId
-    candidateEligible := observerMatched && observerActiveTabHwnd
-        && explorerCtrlAddRequestUsesNavigationEvents
-        && explorerCtrlAddRequestRequirePathChange
-        && explorerCtrlAddRequestClass == "CabinetWClass"
-        && explorerCtrlAddRequestHwnd = eventHwnd
+    candidateEligible  := observerMatched && observerActiveTabHwnd
+                        && explorerCtrlAddRequestUsesNavigationEvents
+                        && explorerCtrlAddRequestRequirePathChange
+                        && explorerCtrlAddRequestClass == "CabinetWClass"
+                        && explorerCtrlAddRequestHwnd = eventHwnd
     eventPath := candidateEligible ? _NormalizeExplorerNavigationUrl(url) : ""
 
     Critical, On
+    ; Create per-host navigation state before advancing the generation used by waiting requests.
     if !explorerNavigationStates.HasKey(eventHwnd)
-        explorerNavigationStates[eventHwnd] := { eventPath: "", eventPathActiveTabHwnd: 0
-            , eventPathGeneration: 0, generation: 0, lastReadGeneration: 0 }
+        explorerNavigationStates[eventHwnd] := { eventPath: "", eventPathActiveTabHwnd: 0, eventPathGeneration: 0, generation: 0, lastReadGeneration: 0 }
     navigationState := explorerNavigationStates[eventHwnd]
     navigationState.generation += 1
     eventGeneration := navigationState.generation
     acceptEventPath := eventPath != ""
-        && candidateRequestId = explorerCtrlAddRequestId
-        && explorerCtrlAddRequestUsesNavigationEvents
-        && explorerCtrlAddRequestRequirePathChange
-        && explorerCtrlAddRequestClass == "CabinetWClass"
-        && explorerCtrlAddRequestHwnd = eventHwnd
+                    && candidateRequestId = explorerCtrlAddRequestId
+                    && explorerCtrlAddRequestUsesNavigationEvents
+                    && explorerCtrlAddRequestRequirePathChange
+                    && explorerCtrlAddRequestClass == "CabinetWClass"
+                    && explorerCtrlAddRequestHwnd = eventHwnd
+    ; Store the event URL only after dispatch/tab/request checks prove it belongs to the current request.
     if acceptEventPath {
         navigationState.eventPath := eventPath
         navigationState.eventPathActiveTabHwnd := observerActiveTabHwnd
@@ -11592,15 +11789,17 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
     }
     explorerNavigationStates[eventHwnd] := navigationState
     wakePathRequest := explorerCtrlAddRequestUsesNavigationEvents
-        && explorerCtrlAddRequestWaitingForNavigationEvent
-        && explorerCtrlAddRequestClass == "CabinetWClass"
-        && explorerCtrlAddRequestHwnd = eventHwnd
-        && eventGeneration != explorerCtrlAddRequestNavigationGeneration
+                    && explorerCtrlAddRequestWaitingForNavigationEvent
+                    && explorerCtrlAddRequestClass == "CabinetWClass"
+                    && explorerCtrlAddRequestHwnd = eventHwnd
+                    && eventGeneration != explorerCtrlAddRequestNavigationGeneration
+    ; Wake a matching waiting request only after a newer navigation generation has been recorded.
     if wakePathRequest {
         explorerCtrlAddRequestWaitingForNavigationEvent := False
         SetTimer, RunExplorerCtrlAddWhenReady, -1
     }
     traceMatchingRequest := explorerCtrlAddRequestClass == "CabinetWClass" && explorerCtrlAddRequestHwnd = eventHwnd
+    ; Capture matching-request diagnostic fields while request state is protected from replacement.
     if traceMatchingRequest {
         traceRequestId := explorerCtrlAddRequestId
         traceRequestAgeMs := explorerCtrlAddRequestStartTick ? A_TickCount - explorerCtrlAddRequestStartTick : -1
@@ -11612,9 +11811,9 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
             : 0
         traceWithinDeadline := A_TickCount <= explorerCtrlAddRequestDeadlineTick
         traceIsRefresh := !explorerCtrlAddRequestRequirePathChange
-            && !explorerCtrlAddRequestRequireStablePath
-            && !explorerCtrlAddRequestAllowBestEffortSend
-            && explorerCtrlAddRequestEarliestContentProbeTick > explorerCtrlAddRequestStartTick
+                        && !explorerCtrlAddRequestRequireStablePath
+                        && !explorerCtrlAddRequestAllowBestEffortSend
+                        && explorerCtrlAddRequestEarliestContentProbeTick > explorerCtrlAddRequestStartTick
         traceRequestKind := explorerCtrlAddRequestRequirePathChange
             ? "path_change"
             : (explorerCtrlAddRequestRequireStablePath
@@ -11623,6 +11822,7 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
     }
     Critical, Off
 
+    ; Log the captured event/request relationship after leaving the shared-state critical section.
     if traceMatchingRequest
         _DebugTrace_ExplorerCtrlAdd("navigation_event"
             , "hwnd=" . eventHwnd . " generation=" . eventGeneration
@@ -11681,12 +11881,12 @@ _DebugTrace_RecordDialogToolbarBaselineCrosscheck(hwndDlg, initialPath, toolbarP
     if !k_debugTraceExplorerCtrlAddEnabled
         return
 
-    dialogPathStartTick := A_TickCount
-    dialogPath := GetDialogFolderPath(hwndDlg, 25)
-    dialogPathElapsedMs := A_TickCount - dialogPathStartTick
+    dialogPathStartTick   := A_TickCount
+    dialogPath            := GetDialogFolderPath(hwndDlg, 25)
+    dialogPathElapsedMs   := A_TickCount - dialogPathStartTick
 
     dialogIdListStartTick := A_TickCount
-    dialogIdListPath := GetDialogFolderIdentityFromIdList(hwndDlg, 25)
+    dialogIdListPath      := GetDialogFolderIdentityFromIdList(hwndDlg, 25)
     dialogIdListElapsedMs := A_TickCount - dialogIdListStartTick
 
     dialogPathChanged := (dialogPath != "" && dialogPath != initialPath)
@@ -12249,11 +12449,11 @@ RunExplorerCtrlAddWhenReady:
                 , False, requestId)
         }
 
-        pathProbeStartTick := A_TickCount
+        pathProbeStartTick        := A_TickCount
         pathProbeRequestIsCurrent := False
-        pathProbeSource := "folder_identity"
-        eventPathGeneration := 0
-        currentPath := ""
+        pathProbeSource           := "folder_identity"
+        eventPathGeneration       := 0
+        currentPath               := ""
 
         ; Only an event-backed, path-changing CabinetWClass request can consume
         ; the event URL. The helper also proves that its original tab is active.
@@ -12286,9 +12486,10 @@ RunExplorerCtrlAddWhenReady:
             explorerCtrlAddRequestNavigationGeneration := pathProbeSource == "navigate_complete_url"
                 ? eventPathGeneration
                 : _GetExplorerLastPathReadGeneration(requestTargetHwnd)
+
             explorerCtrlAddRequestNextNavigationFallbackTick := A_TickCount + k_explorerCtrlAddNavigationFallbackMs
-            requestNavigationGeneration := explorerCtrlAddRequestNavigationGeneration
-            requestNextNavigationFallbackTick := explorerCtrlAddRequestNextNavigationFallbackTick
+            requestNavigationGeneration                      := explorerCtrlAddRequestNavigationGeneration
+            requestNextNavigationFallbackTick                := explorerCtrlAddRequestNextNavigationFallbackTick
         }
         _DebugTrace_ExplorerCtrlAdd("path_probe"
             , "scenario=navigation elapsedMs=" . pathProbeElapsedMs
@@ -12341,8 +12542,7 @@ RunExplorerCtrlAddWhenReady:
             }
         }
 
-        if (navigationPathState == "unavailable" && requestWindowClass == "#32770"
-         && !requestRequiresStrictPathChange) {
+        if (navigationPathState == "unavailable" && requestWindowClass == "#32770" && !requestRequiresStrictPathChange) {
             ; Give the dialog one short opportunity to publish a comparable path.
             ; After that, Details/content state becomes authoritative because every
             ; #32770 folder-identity backend may legitimately remain unavailable.
@@ -12361,11 +12561,11 @@ RunExplorerCtrlAddWhenReady:
             ; instead of spending that window repeatedly asking for a missing path.
             ; Details mode may authorize one early alignment; visible content can
             ; then authorize the corrective alignment without another path lookup.
-            explorerCtrlAddRequestDeadlineTick                 := A_TickCount + k_explorerCtrlAddTimeoutMs
+            explorerCtrlAddRequestDeadlineTick                  := A_TickCount + k_explorerCtrlAddTimeoutMs
             explorerCtrlAddRequestPathlessContentFallbackActive := True
-            explorerCtrlAddRequestRequirePathChange            := False
-            requestDeadlineTick                                := explorerCtrlAddRequestDeadlineTick
-            requestRequiresPathChange                          := False
+            explorerCtrlAddRequestRequirePathChange             := False
+            requestDeadlineTick                                 := explorerCtrlAddRequestDeadlineTick
+            requestRequiresPathChange                           := False
             _DebugTrace_ExplorerCtrlAdd("navigation_pathless_view_state_fallback"
                 , "initialPath=[" . requestInitialPath . "] newContentDeadlineMs="
                 . k_explorerCtrlAddTimeoutMs, False, requestId)
@@ -12421,6 +12621,7 @@ RunExplorerCtrlAddWhenReady:
     contentProbeGateIsCurrent := (requestId = explorerCtrlAddRequestId)
     if contentProbeGateIsCurrent
         requestEarliestContentProbeTick := explorerCtrlAddRequestEarliestContentProbeTick
+
     contentProbeGateClosed := contentProbeGateIsCurrent && A_TickCount < requestEarliestContentProbeTick
     if contentProbeGateClosed {
         remainingContentProbeDelayMs := Max(1 , requestEarliestContentProbeTick - A_TickCount)
@@ -12962,14 +13163,18 @@ _RunPostActivationLButtonCheck(columnGesture) {
 
     ; A newer inactive-window click replaced this snapshot, so let the newer
     ; timer instance make the decision.
+    ; Discard a replaced activation callback before checking or acting on its captured window.
     if (queuedId != postActivationLButtonId) {
+        ; Trace supersession before returning without touching the newer activation request.
         if headerActivationTraceCandidate
             _DebugTrace_ExplorerHeader("header_activation_skipped"
                 , "hwnd=" . targetHwnd . " activationId=" . queuedId . " reason=superseded", True)
         Return
     }
 
+    ; Reject a vanished target before waiting for activation or release.
     if (!targetHwnd || !WinExist("ahk_id " . targetHwnd)) {
+        ; Trace the missing-window exit before abandoning this callback.
         if headerActivationTraceCandidate
             _DebugTrace_ExplorerHeader("header_activation_skipped"
                 , "hwnd=" . targetHwnd . " activationId=" . queuedId . " reason=window_missing", True)
@@ -12979,9 +13184,12 @@ _RunPostActivationLButtonCheck(columnGesture) {
     ; Activation and mouse release do not have deterministic timing. Retry this
     ; one-shot timer until both are complete, but abandon the stale snapshot at
     ; its deadline so no delayed send can reach a later foreground window.
+    ; Wait for foreground activation and mouse release before classifying or sending into the target.
     if (WinExist("A") != targetHwnd || GetKeyState("LButton", "P")) {
+        ; Schedule another readiness check only while the activation/release deadline has time remaining.
         if (A_TickCount < deadlineTick)
             SetTimer, PostActivationLButtonCheck, % -k_postActivationLButtonPollMs
+        ; Otherwise trace the timeout before returning without classifying an unready window.
         else if headerActivationTraceCandidate
             _DebugTrace_ExplorerHeader("header_activation_skipped"
                 , "hwnd=" . targetHwnd . " activationId=" . queuedId . " reason=activation_or_release_timeout"
@@ -12989,24 +13197,29 @@ _RunPostActivationLButtonCheck(columnGesture) {
         Return
     }
 
+    ; Release a retained width gesture's deferred flag after activation/release readiness has been established.
     if IsObject(columnGesture)
         columnGesture.deferred := False
 
     ; Keep the delayed recovery scoped to Explorer and common file dialogs, the
     ; only windows where this first-click Ctrl+NumpadAdd behavior is intended.
     WinGetClass, targetClass, ahk_id %targetHwnd%
+    ; Reject a host that is no longer Explorer/a dialog before shell-specific click handling.
     if !(targetClass == "CabinetWClass" || targetClass == "#32770") {
+        ; Trace an unsupported host class before leaving the post-activation path.
         if headerActivationTraceCandidate
             _DebugTrace_ExplorerHeader("header_activation_skipped"
                 , "hwnd=" . targetHwnd . " activationId=" . queuedId . " reason=window_class class=" . targetClass, True)
         Return
     }
+    ; Trace activation readiness before filtering its control and classifying the captured point.
     if headerActivationTraceCandidate
         _DebugTrace_ExplorerHeader("header_activation_ready"
             , "hwnd=" . targetHwnd . " activationId=" . queuedId . " class=" . targetClass . " ctrlNN=[" . targetCtrl . "]")
 
     ; Ignore unrelated controls in those windows. The deferred path must stay
     ; narrower than the normal click handler because it runs after activation.
+    ; Reject unsupported control surfaces before title-bar probes or any navigation/alignment action.
     if  !(InStr(targetCtrl, "DirectUIHWND", True)
        || InStr(targetCtrl, "SysListView32", True)
        || InStr(targetCtrl, "SysHeader32", True)
@@ -13016,16 +13229,20 @@ _RunPostActivationLButtonCheck(columnGesture) {
     ; Re-run title-bar filtering after activation so caption/title clicks do not
     ; get mistaken for shell-view clicks.
     titleBarState := _GetTitleBarProbeState(clickX, clickY, False, targetHwnd, targetCtrl, targetClass)
+    ; Leave a confirmed native caption click to Windows before interpreting it as file-view input.
     if (titleBarState == "caption") {
+        ; Trace the caption rejection before returning from post-activation handling.
         if headerActivationTraceCandidate
             _DebugTrace_ExplorerHeader("header_activation_skipped"
                 , "hwnd=" . targetHwnd . " activationId=" . queuedId . " reason=titlebar_caption", True)
         Return
     }
 
+    ; Use the deferred title-bar check only after the fast result remained inconclusive for an eligible host.
     if (titleBarState == "other"
      && WindowNeedsTitleBarUIA(targetHwnd, targetClass)
      && MouseIsOverTitleBarDeferred(clickX, clickY, False, targetHwnd, targetCtrl, targetClass)) {
+        ; Trace the deferred title-bar rejection before returning without a shell action.
         if headerActivationTraceCandidate
             _DebugTrace_ExplorerHeader("header_activation_skipped"
                 , "hwnd=" . targetHwnd . " activationId=" . queuedId . " reason=titlebar_deferred", True)
@@ -13035,6 +13252,7 @@ _RunPostActivationLButtonCheck(columnGesture) {
     ; Any completed SysTreeView32 click may select a Quick Access folder. Avoid
     ; UIA hit classification: only a changed path can authorize column alignment,
     ; so expand/collapse and same-folder clicks expire without calling SendCtrlAdd().
+    ; Route a tree click directly to changed-folder readiness before the navigation-header and content cases.
     if (InStr(targetCtrl, "SysTreeView32", True)) {
         _RequestExplorerCtrlAdd(targetHwnd, targetClass, targetCtrl, 0, initialPath, True)
         Return
@@ -13042,13 +13260,17 @@ _RunPostActivationLButtonCheck(columnGesture) {
 
     ; Prefer the completed click's mouse-down classification to avoid another UIA
     ; lookup. Fall back to a live classification when that probe was inconclusive.
+    ; Handle breadcrumb/Refresh controls before file-view header or blank-space classification.
     if (_IsExplorerNavigationHeaderCtrl(targetCtrl)) {
         headerKind := capturedHeaderKind
+        ; Probe a navigation action only if the mouse-down snapshot did not already identify it.
         if !(headerKind = "refresh" || headerKind = "path_change")
             headerKind := _GetExplorerHeaderNavigationKind(clickX, clickY, 250)
+        ; Discard a superseded navigation probe before it can publish a request for the old activation.
         if (queuedId != postActivationLButtonId)
             Return
 
+        ; Reject unknown or unrelated navigation actions before choosing Refresh versus changed-path rules.
         if !(headerKind = "refresh" || headerKind = "path_change") {
             rejectionReason := (headerKind = "unavailable") ? "header_kind_unavailable" : "header_kind_not_navigation"
             activeRequestId := debugTraceExplorerCtrlAddRequestOpen ? explorerCtrlAddRequestId : 0
@@ -13064,9 +13286,11 @@ _RunPostActivationLButtonCheck(columnGesture) {
             Return
         }
 
+        ; Use Refresh's settling gate before the changed-directory request alternative.
         if (headerKind = "refresh") {
             _RequestHeaderNavigationCtrlAdd(targetHwnd, targetClass, initialPath, False, k_explorerCtrlAddRefreshMinimumWaitMs)
         }
+        ; Require a changed folder for a path-changing header after Refresh was excluded.
         else if (headerKind = "path_change")
             _RequestHeaderNavigationCtrlAdd(targetHwnd, targetClass, initialPath, True)
         Return
@@ -13074,9 +13298,12 @@ _RunPostActivationLButtonCheck(columnGesture) {
 
     ; Header recovery shares the normal width comparison and manual-resize block.
     ; Unsupported controls retain their existing focused-shortcut fallback.
+    ; Handle an explicit native column header before considering DirectUI or list-background clicks.
     if (InStr(targetCtrl, "SysHeader32", True)) {
+        ; Prefer retained width comparison when enabled and a native target exists, before shortcut sizing.
         if (k_useColumnWidthResizeComparison && IsObject(columnGesture.target))
             _HandleColumnHeaderWidthResult(columnGesture, targetHwnd, targetCtrl)
+        ; Use the shortcut fallback only if the target window's manual-width lock permits it.
         else if (disableSendCtrlHwnd != targetHwnd)
             _SendFocusedCtrlAdd(targetHwnd, targetCtrl, 60, 15, 6, "post_activation_sysheader")
         Return
@@ -13086,28 +13313,37 @@ _RunPostActivationLButtonCheck(columnGesture) {
     ; clicks. Item clicks may select or navigate, and replaying that broader
     ; logic here would be more invasive than this activation-click fix should be.
     postActivationBlankClick := False
+    ; Classify a DirectUI content surface only after tree, navigation-header, and native-header cases finish.
     if (InStr(targetCtrl, "DirectUIHWND", True)) {
+        ; Use the common-dialog classifier for dialogs before the Explorer classifier alternative.
         if (targetClass == "#32770")
             clickKind := DialogClickClassify(clickX, clickY, targetCtrl)
         else
             clickKind := ExplorerClickClassify(clickX, clickY, targetCtrl)
 
+        ; Trace the new content classification before selecting its header or blank-space action.
         if k_debugTraceExplorerCtrlAddEnabled
             _DebugTrace_ExplorerHeader("header_activation_classified"
                 , "hwnd=" . targetHwnd . " activationId=" . queuedId . " ctrlNN=[" . targetCtrl . "] kind=[" . clickKind . "]"
                 , clickKind != "header")
+        ; Resolve a confirmed DirectUI header before considering background alignment.
         if (clickKind == "header") {
+            ; Prefer Explorer width comparison before using a focus-and-shortcut fallback for that header.
             if (k_useColumnWidthResizeComparison && targetClass == "CabinetWClass")
                 _HandleColumnHeaderWidthResult(columnGesture, targetHwnd, targetCtrl)
+            ; Use header shortcut sizing only when the existing manual-width lock does not block this host.
             else if (disableSendCtrlHwnd != targetHwnd)
                 _SendFocusedCtrlAdd(targetHwnd, targetCtrl, 60, 15, 6, "post_activation_directui_header")
             Return
         }
+        ; Retain a confirmed blank classification only after the header case was ruled out.
         else if (clickKind == "blank")
             postActivationBlankClick := True
+        ; Use pixel sampling only as the remaining common-dialog empty-classification fallback.
         else if (targetClass == "#32770" && clickKind == "")
             postActivationBlankClick := AreaLooksUniformFast(clickX, clickY)
     }
+    ; Use native-list blank-space testing only when the DirectUI route did not apply.
     else if (InStr(targetCtrl, "SysListView32", True)) {
         ; Classify the captured click point, so moving the pointer while the
         ; activation timer is pending cannot change which pixels are inspected.
@@ -13116,6 +13352,7 @@ _RunPostActivationLButtonCheck(columnGesture) {
 
     ; Force the shell-view wait path because this recovery runs immediately after
     ; activation and may need the target to settle before Ctrl+NumpadAdd is useful.
+    ; Request ordinary background alignment only after the captured point was classified as blank.
     if (postActivationBlankClick)
         SendCtrlAdd(targetHwnd, targetClass, targetCtrl, True)
 Return
@@ -13592,6 +13829,264 @@ Return
     _ProcessLButton()
 Return
 
+; Handle a qualified blank-space release; True preserves an early exit by the owner.
+; Retain the shared release target consumed later by SendCtrlAddLabel.
+_HandleLButtonBlankSpaceClick(_winClassD, headerTraceCandidate, headerTraceDownTick) {
+    global _winCtrlU, _winIdU, controlHwnd, isBlankSpaceNonExplorer, releaseReportView
+
+    If InStr(_winCtrlU, "SysListView32", True) {
+        if (_winClassD == "CabinetWClass" || _winClassD == "#32770") {
+            SetTimer, SendCtrlAddLabel, -125
+        }
+        else {
+            ; The released list may disappear before this optional fit is queued.
+            controlHwnd := 0
+            releaseReportView := False
+            try {
+                ControlGet, controlHwnd, Hwnd,, %_winCtrlU%, ahk_id %_winIdU%
+                if (controlHwnd && DllCall("user32\IsChild", "Ptr", _winIdU, "Ptr", controlHwnd, "Int"))
+                    releaseReportView := IsSysListViewReportView(controlHwnd)
+                else
+                    controlHwnd := 0
+            } catch {
+                controlHwnd := 0
+            }
+            if (!controlHwnd) {
+                isBlankSpaceNonExplorer := False
+                _DebugTrace_ExplorerHeader("header_click_skipped"
+                    , "hwnd=" . _winIdU . " reason=release_target_unavailable ctrlNN=[" . _winCtrlU . "]"
+                    , True, headerTraceCandidate ? headerTraceDownTick : 0)
+                GoSub, EnableTimers
+                Return True
+            }
+            If (releaseReportView)
+                SetTimer, SendCtrlAddLabel, -125
+        }
+    }
+    Else
+        SetTimer, SendCtrlAddLabel, -125
+    return False
+}
+
+; Run the existing header-sizing fallbacks; True tells the gesture owner to stop.
+; Shared temporary bindings and the original timer-restoration paths are preserved.
+_HandleLButtonColumnHeaderClick(_winClassD, headerTraceCandidate, headerTraceDownTick, listViewClick) {
+    global _winCtrlU, _winIdU, ctype, directHeaderFocusSucceeded, directHeaderSendSucceeded
+    global k_isModernExplorerInReg, k_isWin11, lbX2, lbY2, pt
+
+    ; Use the modern Explorer focus-and-send route first, before older UIA fallbacks.
+    if (_winClassD == "CabinetWClass" && k_isWin11 && k_isModernExplorerInReg) {
+
+        _SendFocusedCtrlAdd(_winIdU, _winCtrlU, 60, 15, 6, "active_modern_explorer_header"
+            , headerTraceCandidate ? headerTraceDownTick : 0)
+    }
+    else {
+        ; Get UIA element
+        pt    := SafeUIA_ElementFromPoint(lbX2, lbY2, "", 2000)
+        ctype := SafeUIA_GetControlType(pt)
+        ; Discard a superseded release classification before selecting any shortcut fallback.
+        if (_IsFileViewClickSuperseded(listViewClick, "after_release_classification")) {
+            GoSub, EnableTimers
+            Return True
+        }
+        ; Trace this classified release outcome before choosing or skipping a header-sizing fallback.
+        if headerTraceCandidate
+            _DebugTrace_ExplorerHeader("header_click_release_type"
+                , "hwnd=" . _winIdU . " ctrlNN=[" . _winCtrlU . "] controlType=[" . ctype . "]"
+                , False, headerTraceDownTick)
+        ; Optional if used later
+        ; cname := SafeUIA_GetName(pt, "")
+        ; Cache risky UIA properties ONCE
+        ; tooltip, % "line4 - " pt.CurrentControlType
+        ; Check the retained modern-header type before the general UIA-type fallbacks below.
+        if (_winClassD == "CabinetWClass"
+         && k_isWin11
+         && k_isModernExplorerInReg
+         && InStr(_winCtrlU, "DirectUIHWND", True)
+         && ctype == 50026) {
+            _DebugTrace_ExplorerHeader("direct_header_ctrladd_attempt"
+                , "source=active_header_uia_controltype_50026 hwnd=" . _winIdU . " ctrlNN=[" . _winCtrlU . "]"
+                , False, 0)
+            directHeaderFocusSucceeded := EnsureFocusedCtrlNN(_winIdU, _winCtrlU, 60, 15)
+            Sleep, 75
+            ; Recheck click ownership after the focus delay before sending the fallback sizing chord.
+            if (_IsFileViewClickSuperseded(listViewClick, "after_header_focus_wait")) {
+                GoSub, EnableTimers
+                Return True
+            }
+            directHeaderSendSucceeded := SendCtrlNumpadAdd()
+            _DebugTrace_ExplorerHeader("direct_header_ctrladd_result"
+                , "source=active_header_uia_controltype_50026 hwnd=" . _winIdU . " ctrlNN=[" . _winCtrlU . "]"
+                . " focus=" . directHeaderFocusSucceeded
+                . " result=" . (directHeaderSendSucceeded ? "sent" : "send_failed")
+                , True, 0)
+            return True
+        }
+
+        ; Reject missing or unsupported UIA types before any fallback can send a shortcut.
+        if (ctype == "" || ctype > 50035 || (ctype > 50008 && ctype < 50031)) {
+            ; Trace this classified release outcome before choosing or skipping a header-sizing fallback.
+            if headerTraceCandidate
+                _DebugTrace_ExplorerHeader("header_click_skipped"
+                    , "hwnd=" . _winIdU . " reason=unsupported_release_control_type controlType=[" . ctype . "]"
+                    , True, headerTraceDownTick)
+            ; DO NOTHING
+            }
+            else {
+                ; Prefer the existing dialog/DirectUI list-or-header route among the supported UIA types.
+                if (ctype  == 50031 || ctype  == 50008) && (_winClassD == "#32770" || InStr(_winCtrlU,"DirectUIHWND3", True)) {
+                _SendFocusedCtrlAdd(_winIdU, _winCtrlU, 60, 15, 6
+                    , "active_header_uia_controltype_50031_or_50008")
+            }
+            ; Handle the native-window UIA type only after the shell-specific types did not match.
+            else if (ctype  == 50035) { ; this most likely would indicate an SysListView based window like 7-zip
+                ; Refresh legacy Windows views before sending their sizing shortcut.
+                If !k_isWin11
+                    Send, {F5}
+
+                _DebugTrace_ExplorerHeader("direct_header_ctrladd_attempt"
+                    , "source=active_header_uia_controltype_50035 hwnd=" . _winIdU
+                    . " ctrlNN=[" . _winCtrlU . "]"
+                    , False, 0)
+                directHeaderSendSucceeded := SendCtrlNumpadAdd()
+                _DebugTrace_ExplorerHeader("direct_header_ctrladd_result"
+                    , "source=active_header_uia_controltype_50035 hwnd=" . _winIdU
+                    . " ctrlNN=[" . _winCtrlU . "]"
+                    . " result=" . (directHeaderSendSucceeded ? "sent" : "send_failed")
+                    , True, 0)
+            }
+            ; Use the pane-type DirectUI fallback only after the earlier supported types did not match.
+            Else If ((ctype == 50033) && (InStr(_winCtrlU, "DirectUIHWND", True))) {
+
+                _DebugTrace_ExplorerHeader("direct_header_ctrladd_attempt"
+                    , "source=active_header_uia_controltype_50033 hwnd=" . _winIdU
+                    . " ctrlNN=[" . _winCtrlU . "]"
+                    , False, 0)
+                directHeaderSendSucceeded := SendCtrlNumpadAdd()
+                _DebugTrace_ExplorerHeader("direct_header_ctrladd_result"
+                    , "source=active_header_uia_controltype_50033 hwnd=" . _winIdU
+                    . " ctrlNN=[" . _winCtrlU . "]"
+                    . " result=" . (directHeaderSendSucceeded ? "sent" : "send_failed")
+                    , True, 0)
+            }
+        }
+    }
+    return False
+}
+
+; Consume an already-matched double-click and preserve its navigation/fit ordering.
+; Every path returns True because this branch always ended the owning gesture.
+_HandleLButtonDoubleClick(_winIdD, _winClassD, _winCtrlD, directUIClickKind, headerTraceCandidate, headerTraceDownTick, listViewClick) {
+    global allowDoubleClicks, doubleClickStartPath, explorerDirectUIDoubleClick
+    global isBlankSpaceExplorer, isBlankSpaceNonExplorer, prevPath
+
+    if headerTraceCandidate
+        _DebugTrace_ExplorerHeader("header_click_routed"
+            , "hwnd=" . _winIdD . " reason=file_view_double_click kind=[" . directUIClickKind . "]"
+            , True, headerTraceDownTick)
+
+    ; Consume this rapid click sequence before performing its custom action
+    ; so a third or fourth click cannot be interpreted as another pair.
+    allowDoubleClicks := False
+    ; Native/WinForms navigation requires both captured clicks to be blank.
+    if (listViewClick.isList) {
+        if (_CanNavigateUpFromSysListViewClick(listViewClick)) {
+            Send, {Backspace}
+            SetTimer, RunDynaExprTimeout, -1
+        }
+    }
+    else if (isBlankSpaceExplorer || isBlankSpaceNonExplorer) {
+        Send, !{Up}
+        SetTimer, RunDynaExprTimeout, -1
+    }
+
+    KeyWait, Lbutton, U T3
+    if (_IsFileViewClickSuperseded(listViewClick, "after_double_click_release_wait")) {
+        GoSub, EnableTimers
+        Return True
+    }
+
+    if (_winClassD == "CabinetWClass" || _winClassD == "#32770") {
+        ; Every DirectUI shell double-click now uses its captured mouse-down
+        ; path and the shared changed-path plus Details/content proof. Keep
+        ; prevPath only as the legacy fallback for other shell controls.
+        doubleClickStartPath := IsObject(explorerDirectUIDoubleClick)
+            ? explorerDirectUIDoubleClick.initialPath
+            : prevPath
+        if (doubleClickStartPath != "")
+            _RequestExplorerCtrlAdd(_winIdD, _winClassD, _winCtrlD, 0, doubleClickStartPath, True)
+    }
+    else {
+        If InStr(_winCtrlD, "SysListView32", True) {
+            _RequestNonExplorerSysListViewCtrlAdd(_winIdD, _winClassD, _winCtrlD)
+        }
+        Else
+            SendCtrlAdd(_winIdD, _winClassD)
+    }
+
+    GoSub, EnableTimers
+    If isBlankSpaceNonExplorer
+        isBlankSpaceNonExplorer := False
+    If isBlankSpaceExplorer
+        isBlankSpaceExplorer    := False
+    Return True
+}
+
+; Route an already-qualified tree or navigation-header click at its existing branch.
+; Tree completion/rejected headers return True; accepted headers retain owner cleanup.
+_HandleLButtonNavigationClick(_winIdD, _winClassD, lbX1, lbY1, activeBeforeLButton, navigationStartPath, navigationHeaderKind, isTreeClick := False) {
+    global _winCtrlU, _winIdU, activeRequestId, debugTraceExplorerCtrlAddRequestOpen, explorerCtrlAddRequestId
+    global headerKind, k_explorerCtrlAddRefreshMinimumWaitMs, lbX2, lbY2, rejectionReason, useCapturedHeaderKind
+
+    if (isTreeClick) {
+        if (!GetKeyState("LButton", "P") && _winIdU = _winIdD)
+            _RequestExplorerCtrlAdd(_winIdD, _winClassD, _winCtrlD, 0, navigationStartPath, True)
+
+        GoSub, EnableTimers
+        Return True
+    }
+
+    ; Reuse the mouse-down classification only for a completed click near
+    ; the same point. A drag or release elsewhere must not inherit the
+    ; original button action.
+    useCapturedHeaderKind := (   _winIdU = _winIdD
+                              && Abs(lbX1 - lbX2) <= 12
+                              && Abs(lbY1 - lbY2) <= 12
+                              && (navigationHeaderKind = "refresh" || navigationHeaderKind = "path_change"))
+    headerKind := useCapturedHeaderKind
+                ? navigationHeaderKind
+                : _GetExplorerHeaderNavigationKind(lbX2, lbY2, 2000)
+    if !(headerKind = "refresh" || headerKind = "path_change") {
+        rejectionReason := (headerKind = "unavailable") ? "header_kind_unavailable" : "header_kind_not_navigation"
+        activeRequestId := debugTraceExplorerCtrlAddRequestOpen ? explorerCtrlAddRequestId : 0
+        _DebugTrace_ExplorerCtrlAdd("header_request_rejected"
+            , "hwnd=" . _winIdU
+            . " class=" . _winClassD
+            . " sourceCtrlNN=[" . _winCtrlU . "]"
+            . " headerKind=" . headerKind
+            . " initialPath=[" . navigationStartPath . "]"
+            . " rejectionReason=" . rejectionReason
+            . " activeReq=" . activeRequestId
+            , True, 0)
+
+        GoSub, EnableTimers
+        Return True
+    }
+
+    ; Only navigation clicks in an already-active Explorer reset its lock.
+    if (_winClassD == "CabinetWClass" && activeBeforeLButton == _winIdD
+        && _winIdU == _winIdD && _ClearColumnAutoAlignBlock(_winIdD))
+        _DebugTrace_ExplorerHeader("column_auto_align_block_cleared"
+            , "hwnd=" . _winIdD . " reason=header_navigation headerKind=" . headerKind, True)
+
+    if (headerKind = "refresh") {
+        _RequestHeaderNavigationCtrlAdd(_winIdU, _winClassD, navigationStartPath, False, k_explorerCtrlAddRefreshMinimumWaitMs)
+    }
+    else if (headerKind = "path_change")
+        _RequestHeaderNavigationCtrlAdd(_winIdU, _winClassD, navigationStartPath, True)
+    return False
+}
+
 ; Own the DOWN record until handling ends; fallback capture starts only afterward.
 _ProcessLButton() {
     local activeBeforeLButton, clickTick, columnWidthGesture, ctrlNN, hwnd, listViewClick, x, y
@@ -13635,6 +14130,7 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     local isExplorerNavigationHeader, isItemClick, navigationHeaderKind
     local navigationStartPath, nonExplorerDownListViewHwnd, rlsTime, shouldCaptureNavigationPath, timeDiff
 
+    ; Reject a superseded press before cancelling timers or starting this gesture.
     if (_IsFileViewClickSuperseded(listViewClick, "before_gesture")) {
         Return
     }
@@ -13644,6 +14140,7 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     SetTimer, SendCtrlAddLabel, Off
 
     ; Preserve the width baseline before the potentially slow accessibility probe.
+    ; Stop a native-list press rejected during classification before starting shell or release handling.
     if (listViewClick.isList && !_ClassifySysListViewClick(listViewClick)) {
         _IsFileViewClickSuperseded(listViewClick, "after_native_classification")
         Return
@@ -13655,6 +14152,7 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
         && (_winClassD == "CabinetWClass" || _winClassD == "#32770")
         && (InStr(_winCtrlD, "DirectUIHWND", True) || InStr(_winCtrlD, "SysHeader32", True)
             || _IsExplorerNavigationHeaderCtrl(_winCtrlD))
+    ; Start a shell-click trace before path and accessibility probes can delay this press.
     if headerTraceCandidate {
         headerTraceDownTick := A_TickCount
         _DebugTrace_ExplorerHeader("header_click_down"
@@ -13664,21 +14162,23 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
             , False, headerTraceDownTick)
     }
     ; A desktop click restores icons only when this script hid them.
+    ; Restore script-hidden desktop icons before treating the click as a file-view gesture.
     if (desktopIconsHiddenByScript && (_winClassD == "Progman" || _winClassD == "ProgMan" || _winClassD == "WorkerW")) {
+        ; Record icons as visible only after the restoration operation succeeds.
         if (DesktopIcons(true))
             desktopIconsVisible := true
         Return
     }
 
-    isExplorerDirectUIClick    := (_winClassD == "CabinetWClass" || _winClassD == "#32770")
-                               && InStr(_winCtrlD, "DirectUIHWND", True)
-    isExplorerNavigationHeader := (_winClassD == "CabinetWClass" || _winClassD == "#32770")
-                               && _IsExplorerNavigationHeaderCtrl(_winCtrlD)
+    isExplorerDirectUIClick    := (_winClassD == "CabinetWClass" || _winClassD == "#32770") && InStr(_winCtrlD, "DirectUIHWND", True)
+    isExplorerNavigationHeader := (_winClassD == "CabinetWClass" || _winClassD == "#32770") && _IsExplorerNavigationHeaderCtrl(_winCtrlD)
 
     ; Native handles and geometry survive a slow failed accessibility probe as a retry baseline.
     headerRetryTarget := ""
+    ; Save Explorer control geometry before a slow classification can require a release-time retry.
     if (_winClassD == "CabinetWClass" && isExplorerDirectUIClick)
         headerRetryTarget := _CaptureExplorerHeaderRetryTarget(_winIdD, _winCtrlD, lbX1, lbY1)
+    ; Reject a newer-press mismatch after geometry capture, before path or accessibility work.
     if (_IsFileViewClickSuperseded(listViewClick, "after_header_target")) {
         Return
     }
@@ -13686,25 +14186,31 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     ; Classify a header click before any directory lookup. A recognized Refresh
     ; keeps the same directory, so it skips GetExplorerPath() entirely.
     navigationHeaderKind := ""
+    ; Identify navigation-header actions before deciding whether a folder-path lookup is needed.
     if (isExplorerNavigationHeader)
         navigationHeaderKind := _GetExplorerHeaderNavigationKind(lbX1, lbY1, 250)
+    ; Discard an outdated navigation-header result before using it to request a folder path.
     if (_IsFileViewClickSuperseded(listViewClick, "after_navigation_header")) {
         Return
     }
 
     navigationStartPath := ""
     shouldCaptureNavigationPath := ((_winClassD == "CabinetWClass" || _winClassD == "#32770")
-        &&  (isExplorerDirectUIClick
-         || (!isExplorerNavigationHeader && _IsExplorerNavigationSurfaceCtrl(_winCtrlD))
-         || (isExplorerNavigationHeader  && navigationHeaderKind != "refresh")))
+                                    &&  (isExplorerDirectUIClick
+                                     || (!isExplorerNavigationHeader && _IsExplorerNavigationSurfaceCtrl(_winCtrlD))
+                                     || (isExplorerNavigationHeader  && navigationHeaderKind != "refresh")))
 
+    ; Start optional path timing immediately before the conditional folder lookup.
     if headerTraceCandidate
         headerTraceProbeTick := A_TickCount
+    ; Capture the starting folder only on navigation-capable surfaces, before classification can outlast navigation.
     if (shouldCaptureNavigationPath)
         navigationStartPath := GetExplorerPath(_winIdD)
+    ; Stop a superseded folder lookup before classifying or routing the old click.
     if (_IsFileViewClickSuperseded(listViewClick, "after_initial_path_probe")) {
         Return
     }
+    ; Trace the completed path lookup before starting classification timing.
     if headerTraceCandidate {
         _DebugTrace_ExplorerHeader("header_click_path_probe"
             , "hwnd=" . _winIdD . " lookupRequested=" . shouldCaptureNavigationPath
@@ -13717,16 +14223,20 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     ; cannot change the path snapshot used to prove later folder navigation.
     directUIClickKind := ""
     directUIReadStatus := ""
+    ; Classify shell DirectUI contents before choosing item, blank-space, or column-header behavior.
     if (isExplorerDirectUIClick) {
+        ; Use the dialog classifier for common dialogs; Explorer receives its own classifier instead.
         if (_winClassD == "#32770")
             directUIClickKind := DialogClickClassify(lbX1, lbY1, _winCtrlD)
         else
             directUIClickKind := ExplorerClickClassify(lbX1, lbY1, _winCtrlD, directUIReadStatus)
     }
+    ; Discard stale classification before starting drag tracking or updating double-click history.
     if (_IsFileViewClickSuperseded(listViewClick, "after_directui_classification")) {
         Return
     }
 
+    ; Trace the classification before the result is used to select click actions.
     if headerTraceCandidate
         _DebugTrace_ExplorerHeader("header_click_classified"
             , "hwnd=" . _winIdD . " ctrlNN=[" . _winCtrlD . "] kind=[" . directUIClickKind . "]"
@@ -13739,12 +14249,15 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     ; Arm before activation returns or mouse-up waits, reusing Explorer's item result.
     ; Native list items also qualify in applications such as 7-Zip; headers and blank space do not.
     desktopDragItem := False
+    ; Reuse the native ListView classification when deciding whether an item drag can start.
     if (InStr(_winCtrlD, "SysListView32", True)) {
         desktopDragItem := (listViewClick.clickType == "item")
     }
+    ; Arm item-drag tracking before activation deferral or any mouse-release wait.
     if ((_winClassD == "CabinetWClass" && directUIClickKind == "item") || desktopDragItem)
         _StartDesktopIconDrag(_winIdD, lbX1, lbY1)
 
+    ; Recheck press ownership before this click can alter retained double-click history.
     if (_IsFileViewClickSuperseded(listViewClick, "before_double_click_capture")) {
         Return
     }
@@ -13752,13 +14265,15 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     ; A confirmed column header can sort or resize a column, but never opens a
     ; folder, so exclude it from DirectUI double-click navigation detection.
     isExplorerDirectUIColumnHeader := (directUIClickKind == "header")
-    explorerDirectUIDoubleClick := _CaptureExplorerDirectUIDoubleClick(_winIdD, _winClassD, _winCtrlD
+    explorerDirectUIDoubleClick    := _CaptureExplorerDirectUIDoubleClick(_winIdD, _winClassD, _winCtrlD
         , lbX1, lbY1, navigationStartPath, isExplorerDirectUIColumnHeader || directUIClickKind == "unknown")
 
     ; If this press is aimed at a different top-level window, defer all UIA hit
     ; testing and column work until Windows completes the focus change.
+    ; Defer remaining handling for a previously inactive window before title-bar and release processing.
     if (_winIdD && activeBeforeLButton && _winIdD != activeBeforeLButton) {
         _RequestPostActivationLButtonCheck(_winIdD, _winCtrlD, lbX1, lbY1, navigationStartPath, navigationHeaderKind, columnWidthGesture)
+        ; Trace the activation handoff before this press exits its synchronous path.
         if headerTraceCandidate
             _DebugTrace_ExplorerHeader("header_click_deferred"
                 , "hwnd=" . _winIdD . " reason=window_activation activationId=" . postActivationLButtonId
@@ -13768,21 +14283,26 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
 
     titleBarState := _GetTitleBarProbeState(lbX1, lbY1, False, _winIdD, _winCtrlD, _winClassD)
 
+    ; Leave native caption clicks to Windows before disabling the ordinary tracking timers.
     if (titleBarState == "caption") {
+        ; Trace this exit decision before leaving the current click branch; diagnostics remain optional.
         if headerTraceCandidate
             _DebugTrace_ExplorerHeader("header_click_skipped", "hwnd=" . _winIdD . " reason=titlebar_caption", True, headerTraceDownTick)
         Return
     }
 
+    ; Use the deferred title-bar probe only after the fast probe remained inconclusive for an eligible window.
     if (titleBarState == "other"
      && WindowNeedsTitleBarUIA(_winIdD, _winClassD)
      && MouseIsOverTitleBarDeferred(lbX1, lbY1, False, _winIdD, _winCtrlD, _winClassD)) {
+        ; Trace this exit decision before leaving the current click branch; diagnostics remain optional.
         if headerTraceCandidate
             _DebugTrace_ExplorerHeader("header_click_skipped", "hwnd=" . _winIdD . " reason=titlebar_deferred", True, headerTraceDownTick)
         Return
     }
 
     ; A newer press may have arrived during the title-bar/accessibility probes.
+    ; Recheck ownership after title-bar probes, before disabling ordinary tracking timers.
     if (_IsFileViewClickSuperseded(listViewClick, "after_titlebar_probes")) {
         Return
     }
@@ -13796,13 +14316,16 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     ; When the press starts on a plain resizable edge that is already flush to a
     ; visible adjacent window, let the native resize happen and mirror the
     ; partner window with a short timer until LButton is released.
+    ; Hand a docked-edge resize to its watcher before normal file-view click handling can run.
     if (TryStartLButtonResizeSync(lbX1, lbY1, _winIdD)) {
+        ; Trace this exit decision before leaving the current click branch; diagnostics remain optional.
         if headerTraceCandidate
             _DebugTrace_ExplorerHeader("header_click_skipped", "hwnd=" . _winIdD . " reason=docked_resize", True, headerTraceDownTick)
         return
     }
 
     clearedSendCtrlBlock := False
+    ; Check for the unlocking double-click only when a manual-width lock already exists.
     if (disableSendCtrlHwnd != "")
         clearedSendCtrlBlock := _TryClearSendCtrlBlockOnFileViewDoubleClick(_winIdD, _winCtrlD, lbX1, lbY1
             , isExplorerDirectUIClick && (directUIClickKind == "blank" || directUIClickKind == "item"))
@@ -13811,25 +14334,32 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     ; automatic alignment and requests it if the captured view remains eligible.
     ; Wait for mouse-up because SendCtrlAdd() rejects sends while LButton is down;
     ; the native clicks still reach the target through the `~` hotkey prefix.
+    ; Process a newly cleared width lock before the ordinary locked-window rejection below.
     If clearedSendCtrlBlock {
+        ; Trace the unlocking route before waiting for the double-click release.
         if headerTraceCandidate
             _DebugTrace_ExplorerHeader("header_click_routed"
                 , "hwnd=" . _winIdD . " reason=resize_block_cleared_by_file_view_double_click", True, headerTraceDownTick)
         KeyWait, LButton, U T3
+        ; Recheck ownership after waiting for release, before requesting unlocked alignment.
         if (_IsFileViewClickSuperseded(listViewClick, "after_unlock_release_wait")) {
             GoSub, EnableTimers
             Return
         }
 
+        ; Request post-unlock alignment only after release, since the send path rejects a held button.
         If !GetKeyState("LButton", "P") {
+            ; For an unlocked Explorer item, require the captured folder transition before requesting alignment.
             if (isExplorerDirectUIClick && directUIClickKind == "item") {
                 ; Prefer the first click's path because navigation can start on the second press.
                 doubleClickStartPath := IsObject(explorerDirectUIDoubleClick)
-                    ? explorerDirectUIDoubleClick.initialPath
-                    : navigationStartPath
+                                        ? explorerDirectUIDoubleClick.initialPath
+                                        : navigationStartPath
+                ; Queue the item-navigation request only when a starting folder is available for comparison.
                 if (doubleClickStartPath != "")
                     _RequestExplorerCtrlAdd(_winIdD, _winClassD, _winCtrlD, 0, doubleClickStartPath, True)
             }
+            ; Use direct shell alignment for the remaining unlocked shell clicks after the item-navigation case.
             else if (_winClassD == "CabinetWClass" || _winClassD == "#32770") {
                 SendCtrlAdd(_winIdD, _winClassD, _winCtrlD)
             }
@@ -13844,8 +14374,10 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
 
     ; Let Explorer toolbar clicks reach release-time navigation classification.
     ; Only a recognized action in an already-active Explorer clears the lock.
+    ; Honor this window's manual-width lock before ordinary alignment, while allowing navigation-header handling.
     if (disableSendCtrlHwnd == _winIdD
         && !(_winClassD == "CabinetWClass" && isExplorerNavigationHeader)) {
+        ; Trace this exit decision before leaving the current click branch; diagnostics remain optional.
         if headerTraceCandidate
             _DebugTrace_ExplorerHeader("header_click_skipped"
                 , "hwnd=" . _winIdD . " reason=manual_resize_block folder=[" . columnAutoAlignBlockFolder . "]"
@@ -13853,12 +14385,14 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
         GoSub, EnableTimers
         Return
     }
+    ; Clear an obsolete lock only after confirming its recorded window no longer exists.
     Else If (!WinExist("ahk_id " . disableSendCtrlHwnd))
         _ClearColumnAutoAlignBlock()
 
     ; Chromium webpage clicks do not benefit from the generic non-Explorer
     ; blank-space classification or SendCtrlAdd() flow. The hotkey predicate
     ; already kept title-bar and caption-button clicks out of this branch.
+    ; Stop Chromium content clicks before generic blank-space sampling and column alignment.
     if (IsChromiumContentClick(_winIdD, _winClassD, _winCtrlD)) {
         GoSub, EnableTimers
         Return
@@ -13872,58 +14406,12 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
                         && (A_TimeSincePriorHotkey <= k_DoubleClickTime)
                         && (Abs(lbX1-lbX2) < 25 && Abs(lbY1-lbY2) < 25)
                         && InStr(_winCtrlD, "DirectUIHWND", True)
-    if (allowDoubleClicks && (IsObject(explorerDirectUIDoubleClick) || isLegacyDoubleClick
-        || listViewClick.doubleClick)) {
-        if headerTraceCandidate
-            _DebugTrace_ExplorerHeader("header_click_routed"
-                , "hwnd=" . _winIdD . " reason=file_view_double_click kind=[" . directUIClickKind . "]"
-                , True, headerTraceDownTick)
-
-        ; Consume this rapid click sequence before performing its custom action
-        ; so a third or fourth click cannot be interpreted as another pair.
-        allowDoubleClicks := False
-        ; Native/WinForms navigation requires both captured clicks to be blank.
-        if (listViewClick.isList) {
-            if (_CanNavigateUpFromSysListViewClick(listViewClick)) {
-                Send, {Backspace}
-                SetTimer, RunDynaExprTimeout, -1
-            }
-        }
-        else if (isBlankSpaceExplorer || isBlankSpaceNonExplorer) {
-            Send, !{Up}
-            SetTimer, RunDynaExprTimeout, -1
-        }
-
-        KeyWait, Lbutton, U T3
-        if (_IsFileViewClickSuperseded(listViewClick, "after_double_click_release_wait")) {
-            GoSub, EnableTimers
+    ; Dispatch a recognized double-click before resetting the single-click classification flags.
+    if (allowDoubleClicks && (IsObject(explorerDirectUIDoubleClick) || isLegacyDoubleClick || listViewClick.doubleClick)) {
+        ; Honor the selected action's stop result here so later click actions cannot also run.
+        if (_HandleLButtonDoubleClick(_winIdD, _winClassD, _winCtrlD, directUIClickKind
+            , headerTraceCandidate, headerTraceDownTick, listViewClick))
             Return
-        }
-
-        if (_winClassD == "CabinetWClass" || _winClassD == "#32770") {
-            ; Every DirectUI shell double-click now uses its captured mouse-down
-            ; path and the shared changed-path plus Details/content proof. Keep
-            ; prevPath only as the legacy fallback for other shell controls.
-            doubleClickStartPath := IsObject(explorerDirectUIDoubleClick)
-                ? explorerDirectUIDoubleClick.initialPath
-                : prevPath
-            if (doubleClickStartPath != "")
-                _RequestExplorerCtrlAdd(_winIdD, _winClassD, _winCtrlD, 0, doubleClickStartPath, True)
-        }
-        else {
-            If InStr(_winCtrlD, "SysListView32", True) {
-                _RequestNonExplorerSysListViewCtrlAdd(_winIdD, _winClassD, _winCtrlD)
-            }
-            Else
-                SendCtrlAdd(_winIdD, _winClassD)
-        }
-
-        GoSub, EnableTimers
-        If isBlankSpaceNonExplorer
-            isBlankSpaceNonExplorer := False
-        If isBlankSpaceExplorer
-            isBlankSpaceExplorer    := False
-        Return
     }
 
     isBlankSpaceExplorer    := False
@@ -13933,48 +14421,61 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
 
     ; A quiet gap makes this the first click of a new sequence and rearms the
     ; custom action for a matching second click.
+    ; Rearm double-click handling only after the previous rapid-click sequence has expired.
     If (!allowDoubleClicks && A_TimeSincePriorHotkey > (listViewClick.isList ? k_DoubleClickTime : 350)) {
         allowDoubleClicks := True
     }
 
     prevPath := ""
+    ; Use shell-specific classification before falling back to non-shell release handling.
     if (_winClassD == "CabinetWClass" || _winClassD == "#32770") {
+        ; Recognize an explicit native header before considering DirectUI or native-list contents.
         if (InStr(_winCtrlD, "SysHeader32", True)) {
             isColumnHeader := True
         }
         else {
+            ; Translate the earlier DirectUI result before deciding whether folder-path polling is useful.
             if (InStr(_winCtrlD, "DirectUIHWND", True)) {
                 ; Reuse the mouse-down classification so header detection and
                 ; DirectUI double-click exclusion use the same UIA result.
                 result := directUIClickKind
 
+                ; Keep headers out of blank-space handling before item and background cases are considered.
                 if (result == "header") {
                     isColumnHeader := True
                     isBlankSpaceExplorer := False
                 }
+                ; Keep file items out of blank-space handling after ruling out a header.
                 else if (result == "item") {
                     isItemClick := True
                     isBlankSpaceExplorer := False
                 }
+                ; Mark a confirmed background click only after header and item results have been excluded.
                 else if (result == "blank") {
                     isBlankSpaceExplorer := True
                 }
+                ; Use pixel uniformity only as the remaining common-dialog classification fallback.
                 else if (_winClassD == "#32770") {
                     isBlankSpaceExplorer := AreaLooksUniformFast(lbX1, lbY1)
                 }
                 ; tooltip, %result%
             }
+            ; Reuse the captured native-list blank result after the DirectUI route did not apply.
             else if (InStr(_winCtrlD, "SysListView32", True)) {
                 isBlankSpaceExplorer := listViewClick.blank
             }
 
+            ; Poll for a starting folder only for item/background clicks; headers do not need this navigation baseline.
             If (!isColumnHeader && (isBlankSpaceExplorer || isItemClick)) {
                 Loop,20 {
+                    ; Stop a superseded click before another folder lookup can do more work.
                     if (_IsFileViewClickSuperseded(listViewClick, "before_path_poll")) {
                         GoSub, EnableTimers
                         Return
                     }
+                    ; Abort folder polling after focus changes, before another lookup can target the old window.
                     if (WinExist("A") != _winIdD) {
+                        ; Trace this exit decision before leaving the current click branch; diagnostics remain optional.
                         if headerTraceCandidate
                             _DebugTrace_ExplorerHeader("header_click_skipped"
                                 , "hwnd=" . _winIdD . " reason=foreground_changed_during_path_probe foreground=" . WinExist("A")
@@ -13983,10 +14484,12 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
                         Return
                     }
                     prevPath := GetExplorerPath(_winIdD)
+                    ; Discard a superseded folder result before accepting it as this click's navigation baseline.
                     if (_IsFileViewClickSuperseded(listViewClick, "after_path_poll")) {
                         GoSub, EnableTimers
                         Return
                     }
+                    ; Stop polling as soon as a folder is available instead of adding another retry delay.
                     if (prevPath != "")
                         break
 
@@ -14000,14 +14503,17 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     rlsTime := 0
     ; Retain the pointer target from the release wait, before the observer's second width read.
     headerReleasePoint := ""
+    ; Use the legacy header-resize observer only when width-snapshot comparison is disabled.
     if (!k_useColumnWidthResizeComparison && _winClassD == "CabinetWClass" && isExplorerDirectUIColumnHeader) {
-        columnResizeDetected := ObserveExplorerColumnResize(_winIdD, rlsTime
-            , headerTraceCandidate ? headerTraceDownTick : 0, headerReleasePoint, listViewClick)
+        columnResizeDetected := ObserveExplorerColumnResize(_winIdD, rlsTime, headerTraceCandidate ? headerTraceDownTick : 0, headerReleasePoint, listViewClick)
+        ; Discard an old observer result before it can set a manual-width lock.
         if (_IsFileViewClickSuperseded(listViewClick, "after_header_resize_observer")) {
             GoSub, EnableTimers
             Return
         }
+        ; Preserve a detected manual resize before any post-release auto-alignment decision.
         if (columnResizeDetected) {
+            ; Trace this exit decision before leaving the current click branch; diagnostics remain optional.
             if headerTraceCandidate
                 _DebugTrace_ExplorerHeader("header_click_skipped", "hwnd=" . _winIdD . " reason=manual_resize_detected", True, headerTraceDownTick)
             _SetColumnAutoAlignBlock(_winIdD)
@@ -14018,14 +14524,18 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     else
         KeyWait, LButton, U T5
 
+    ; Reject a superseded press after release before reusing its control classification.
     if (_IsFileViewClickSuperseded(listViewClick, "after_release_wait")) {
         GoSub, EnableTimers
         Return
     }
+    ; Classify non-shell releases here, after shell-specific mouse-down handling and the release wait.
     If !(_winClassD == "CabinetWClass" || _winClassD == "#32770")  {
+        ; Recognize non-shell native headers before checking their content controls.
         if (InStr(_winCtrlD,"SysHeader32", True)) {
             isColumnHeader := True
         }
+        ; Revalidate native-list identity before reusing its mouse-down blank-space result.
         if (InStr(_winCtrlD, "SysListView32", True)) {
             ; A rebuilt ClassNN must not receive the captured list's click result.
             nonExplorerDownListViewHwnd := 0
@@ -14033,6 +14543,7 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
                 ControlGet, nonExplorerDownListViewHwnd, Hwnd,, %_winCtrlD%, ahk_id %_winIdD%
             catch
                 nonExplorerDownListViewHwnd := 0
+            ; Reject a replaced or detached list before treating its old click result as current.
             if (!nonExplorerDownListViewHwnd || nonExplorerDownListViewHwnd != listViewClick.listHwnd
              || !DllCall("user32\IsChild", "Ptr", _winIdD, "Ptr", nonExplorerDownListViewHwnd, "Int")) {
                 isBlankSpaceNonExplorer := False
@@ -14045,37 +14556,41 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
             isBlankSpaceNonExplorer := AreaLooksUniformFast(lbX1, lbY1, 0xFFFFFF)
     }
 
+    ; Reuse the observer's saved release point before considering a fresh mouse query.
     if IsObject(headerReleasePoint) {
-        lbX2 := headerReleasePoint.x
-        lbY2 := headerReleasePoint.y
-        _winIdU := headerReleasePoint.hwnd
+        lbX2      := headerReleasePoint.x
+        lbY2      := headerReleasePoint.y
+        _winIdU   := headerReleasePoint.hwnd
         _winCtrlU := headerReleasePoint.ctrlNN
     } else
         MouseGetPos, lbX2, lbY2, _winIdU, _winCtrlU
 
     ; Keep the observer's release tick; other click paths retain their existing timing.
+    ; Take a release tick only if the observer did not already supply one, preserving click-duration meaning.
     if (!rlsTime)
         rlsTime := A_TickCount
     timeDiff := rlsTime - initTime
 
     ; Unknown and other/non_header DOWN results do not establish a header resize baseline.
     ; Retry only a stationary completed click, keeping retry time out of its duration check.
+    ; Retry uncertain Explorer header hits only after a quick stationary release on the same control.
     if (_winClassD == "CabinetWClass"
      && (directUIClickKind == "unknown" || (directUIClickKind == "other" && directUIReadStatus == "non_header"))
      && timeDiff < Floor(k_DoubleClickTime/2) && lbX1 == lbX2 && lbY1 == lbY2
      && _winIdU == _winIdD && _winCtrlU == _winCtrlD) {
-        headerRetrySucceeded := _RetryExplorerColumnHeaderClick(headerRetryTarget
-            , headerTraceCandidate ? headerTraceDownTick : 0, listViewClick)
+        headerRetrySucceeded := _RetryExplorerColumnHeaderClick(headerRetryTarget, headerTraceCandidate ? headerTraceDownTick : 0, listViewClick)
+        ; Reject a superseded retry result before promoting the click to a confirmed header.
         if (_IsFileViewClickSuperseded(listViewClick, "after_header_retry")) {
             GoSub, EnableTimers
             Return
         }
+        ; Promote the click to a header only after the guarded release-time retry confirms it.
         if (headerRetrySucceeded) {
-            directUIClickKind := "header"
+            directUIClickKind              := "header"
             isExplorerDirectUIColumnHeader := True
-            isColumnHeader := True
-            isItemClick := False
-            isBlankSpaceExplorer := False
+            isColumnHeader                 := True
+            isItemClick                    := False
+            isBlankSpaceExplorer           := False
             ; Clear the uncertain click candidate now that its header identity is known.
             _CaptureExplorerDirectUIDoubleClick(_winIdD, _winClassD, _winCtrlD, lbX1, lbY1, navigationStartPath, True)
         }
@@ -14083,6 +14598,7 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
 
     ; Proven widths, rather than late pointer coordinates or accessibility time,
     ; decide covered header gestures. Unknown skips only this click's alignment.
+    ; Let proven width comparison handle covered headers before the shortcut-based fallbacks below.
     if (k_useColumnWidthResizeComparison && isColumnHeader
         && ((_winClassD == "CabinetWClass" && isExplorerDirectUIColumnHeader)
             || (IsObject(columnWidthGesture.target) && columnWidthGesture.target.kind == "native"))) {
@@ -14091,6 +14607,7 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
         Return
     }
 
+    ; Trace duration and target eligibility immediately before final release-action dispatch.
     if headerTraceCandidate
         _DebugTrace_ExplorerHeader("header_click_gate"
             , "downHwnd=" . _winIdD . " upHwnd=" . _winIdU . " downCtrl=[" . _winCtrlD . "] upCtrl=[" . _winCtrlU . "]"
@@ -14106,190 +14623,47 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     ; Quick Access needs no UIA hit lookup. Every completed SysTreeView32 click
     ; starts the changed-path watcher; only a current path different from the
     ; mouse-down path can ultimately authorize SendCtrlAdd().
+    ; Handle shell tree navigation before the quick-click gate used for blank space and headers.
     if ((_winClassD == "CabinetWClass" || _winClassD == "#32770") && InStr(_winCtrlD, "SysTreeView32", True)) {
-        if (!GetKeyState("LButton", "P") && _winIdU = _winIdD)
-            _RequestExplorerCtrlAdd(_winIdD, _winClassD, _winCtrlD, 0, navigationStartPath, True)
-
-        GoSub, EnableTimers
-        Return
+        ; Honor the selected action's stop result here so later click actions cannot also run.
+        if (_HandleLButtonNavigationClick(_winIdD, _winClassD, lbX1, lbY1, activeBeforeLButton
+            , navigationStartPath, navigationHeaderKind, True))
+            Return
     }
 
+    ; Allow ordinary release actions only for a quick, nearly stationary click after special routes finish.
     if (timeDiff < floor(k_DoubleClickTime/2) && (abs(lbX1-lbX2) < 15 && abs(lbY1-lbY2) < 15)) {
 
+        ; Dispatch a confirmed blank file-view click before considering column-header or navigation-header actions.
         if (   (InStr(_winCtrlU, "SysListView32", True) || InStr(_winCtrlU, "DirectUIHWND", True))
             && (isBlankSpaceExplorer || isBlankSpaceNonExplorer) ) {
-
-
-            If InStr(_winCtrlU, "SysListView32", True) {
-                if (_winClassD == "CabinetWClass" || _winClassD == "#32770") {
-                    SetTimer, SendCtrlAddLabel, -125
-                }
-                else {
-                    ; The released list may disappear before this optional fit is queued.
-                    controlHwnd := 0
-                    releaseReportView := False
-                    try {
-                        ControlGet, controlHwnd, Hwnd,, %_winCtrlU%, ahk_id %_winIdU%
-                        if (controlHwnd && DllCall("user32\IsChild", "Ptr", _winIdU, "Ptr", controlHwnd, "Int"))
-                            releaseReportView := IsSysListViewReportView(controlHwnd)
-                        else
-                            controlHwnd := 0
-                    } catch {
-                        controlHwnd := 0
-                    }
-                    if (!controlHwnd) {
-                        isBlankSpaceNonExplorer := False
-                        _DebugTrace_ExplorerHeader("header_click_skipped"
-                            , "hwnd=" . _winIdU . " reason=release_target_unavailable ctrlNN=[" . _winCtrlU . "]"
-                            , True, headerTraceCandidate ? headerTraceDownTick : 0)
-                        GoSub, EnableTimers
-                        Return
-                    }
-                    If (releaseReportView)
-                        SetTimer, SendCtrlAddLabel, -125
-                }
-            }
-            Else
-                SetTimer, SendCtrlAddLabel, -125
+            ; Honor the selected action's stop result here so later click actions cannot also run.
+            if (_HandleLButtonBlankSpaceClick(_winClassD, headerTraceCandidate, headerTraceDownTick))
+                Return
         }
+        ; Dispatch a non-item column header only after the blank-space route did not match.
         else if ( isColumnHeader && !isItemClick) {
-
-            if (_winClassD == "CabinetWClass" && k_isWin11 && k_isModernExplorerInReg) {
-
-                _SendFocusedCtrlAdd(_winIdU, _winCtrlU, 60, 15, 6, "active_modern_explorer_header"
-                    , headerTraceCandidate ? headerTraceDownTick : 0)
-            }
-            else {
-                ; Get UIA element
-                pt    := SafeUIA_ElementFromPoint(lbX2, lbY2, "", 2000)
-                ctype := SafeUIA_GetControlType(pt)
-                if (_IsFileViewClickSuperseded(listViewClick, "after_release_classification")) {
-                    GoSub, EnableTimers
-                    Return
-                }
-                if headerTraceCandidate
-                    _DebugTrace_ExplorerHeader("header_click_release_type"
-                        , "hwnd=" . _winIdU . " ctrlNN=[" . _winCtrlU . "] controlType=[" . ctype . "]"
-                        , False, headerTraceDownTick)
-                ; Optional if used later
-                ; cname := SafeUIA_GetName(pt, "")
-                ; Cache risky UIA properties ONCE
-                ; tooltip, % "line4 - " pt.CurrentControlType
-                if (_winClassD == "CabinetWClass"
-                 && k_isWin11
-                 && k_isModernExplorerInReg
-                 && InStr(_winCtrlU, "DirectUIHWND", True)
-                 && ctype == 50026) {
-                    _DebugTrace_ExplorerHeader("direct_header_ctrladd_attempt"
-                        , "source=active_header_uia_controltype_50026 hwnd=" . _winIdU . " ctrlNN=[" . _winCtrlU . "]"
-                        , False, 0)
-                    directHeaderFocusSucceeded := EnsureFocusedCtrlNN(_winIdU, _winCtrlU, 60, 15)
-                    Sleep, 75
-                    if (_IsFileViewClickSuperseded(listViewClick, "after_header_focus_wait")) {
-                        GoSub, EnableTimers
-                        Return
-                    }
-                    directHeaderSendSucceeded := SendCtrlNumpadAdd()
-                    _DebugTrace_ExplorerHeader("direct_header_ctrladd_result"
-                        , "source=active_header_uia_controltype_50026 hwnd=" . _winIdU . " ctrlNN=[" . _winCtrlU . "]"
-                        . " focus=" . directHeaderFocusSucceeded
-                        . " result=" . (directHeaderSendSucceeded ? "sent" : "send_failed")
-                        , True, 0)
-                    return
-                }
-
-                if (ctype == "" || ctype > 50035 || (ctype > 50008 && ctype < 50031)) {
-                    if headerTraceCandidate
-                        _DebugTrace_ExplorerHeader("header_click_skipped"
-                            , "hwnd=" . _winIdU . " reason=unsupported_release_control_type controlType=[" . ctype . "]"
-                            , True, headerTraceDownTick)
-                    ; DO NOTHING
-                    }
-                    else {
-                        if (ctype  == 50031 || ctype  == 50008) && (_winClassD == "#32770" || InStr(_winCtrlU,"DirectUIHWND3", True)) {
-                        _SendFocusedCtrlAdd(_winIdU, _winCtrlU, 60, 15, 6
-                            , "active_header_uia_controltype_50031_or_50008")
-                    }
-                    else if (ctype  == 50035) { ; this most likely would indicate an SysListView based window like 7-zip
-                        If !k_isWin11
-                            Send, {F5}
-
-                        _DebugTrace_ExplorerHeader("direct_header_ctrladd_attempt"
-                            , "source=active_header_uia_controltype_50035 hwnd=" . _winIdU
-                            . " ctrlNN=[" . _winCtrlU . "]"
-                            , False, 0)
-                        directHeaderSendSucceeded := SendCtrlNumpadAdd()
-                        _DebugTrace_ExplorerHeader("direct_header_ctrladd_result"
-                            , "source=active_header_uia_controltype_50035 hwnd=" . _winIdU
-                            . " ctrlNN=[" . _winCtrlU . "]"
-                            . " result=" . (directHeaderSendSucceeded ? "sent" : "send_failed")
-                            , True, 0)
-                    }
-                    Else If ((ctype == 50033) && (InStr(_winCtrlU, "DirectUIHWND", True))) {
-
-                        _DebugTrace_ExplorerHeader("direct_header_ctrladd_attempt"
-                            , "source=active_header_uia_controltype_50033 hwnd=" . _winIdU
-                            . " ctrlNN=[" . _winCtrlU . "]"
-                            , False, 0)
-                        directHeaderSendSucceeded := SendCtrlNumpadAdd()
-                        _DebugTrace_ExplorerHeader("direct_header_ctrladd_result"
-                            , "source=active_header_uia_controltype_50033 hwnd=" . _winIdU
-                            . " ctrlNN=[" . _winCtrlU . "]"
-                            . " result=" . (directHeaderSendSucceeded ? "sent" : "send_failed")
-                            , True, 0)
-                    }
-                }
-            }
+            ; Honor the selected action's stop result here so later click actions cannot also run.
+            if (_HandleLButtonColumnHeaderClick(_winClassD, headerTraceCandidate, headerTraceDownTick, listViewClick))
+                Return
         }
+        ; Consider navigation-header actions only after blank-space and column-header cases did not match.
         else if ( (_winClassD == "CabinetWClass" || _winClassD == "#32770")
                && _IsExplorerNavigationHeaderCtrl(_winCtrlU)) {
-
-            ; Reuse the mouse-down classification only for a completed click near
-            ; the same point. A drag or release elsewhere must not inherit the
-            ; original button action.
-            useCapturedHeaderKind := (   _winIdU = _winIdD
-                                      && Abs(lbX1 - lbX2) <= 12
-                                      && Abs(lbY1 - lbY2) <= 12
-                                      && (navigationHeaderKind = "refresh" || navigationHeaderKind = "path_change"))
-            headerKind := useCapturedHeaderKind
-                        ? navigationHeaderKind
-                        : _GetExplorerHeaderNavigationKind(lbX2, lbY2, 2000)
-            if !(headerKind = "refresh" || headerKind = "path_change") {
-                rejectionReason := (headerKind = "unavailable") ? "header_kind_unavailable" : "header_kind_not_navigation"
-                activeRequestId := debugTraceExplorerCtrlAddRequestOpen ? explorerCtrlAddRequestId : 0
-                _DebugTrace_ExplorerCtrlAdd("header_request_rejected"
-                    , "hwnd=" . _winIdU
-                    . " class=" . _winClassD
-                    . " sourceCtrlNN=[" . _winCtrlU . "]"
-                    . " headerKind=" . headerKind
-                    . " initialPath=[" . navigationStartPath . "]"
-                    . " rejectionReason=" . rejectionReason
-                    . " activeReq=" . activeRequestId
-                    , True, 0)
-
-                GoSub, EnableTimers
+            ; Honor the selected action's stop result here so later click actions cannot also run.
+            if (_HandleLButtonNavigationClick(_winIdD, _winClassD, lbX1, lbY1, activeBeforeLButton
+                , navigationStartPath, navigationHeaderKind))
                 Return
-            }
-
-            ; Only navigation clicks in an already-active Explorer reset its lock.
-            if (_winClassD == "CabinetWClass" && activeBeforeLButton == _winIdD
-                && _winIdU == _winIdD && _ClearColumnAutoAlignBlock(_winIdD))
-                _DebugTrace_ExplorerHeader("column_auto_align_block_cleared"
-                    , "hwnd=" . _winIdD . " reason=header_navigation headerKind=" . headerKind, True)
-
-            if (headerKind = "refresh") {
-                _RequestHeaderNavigationCtrlAdd(_winIdU, _winClassD, navigationStartPath, False, k_explorerCtrlAddRefreshMinimumWaitMs)
-            }
-            else if (headerKind = "path_change")
-                _RequestHeaderNavigationCtrlAdd(_winIdU, _winClassD, navigationStartPath, True)
         }
     }
     ; A SysHeader drag of at least 15 pixels blocks this window's click- and wheel-driven
     ; alignment until a file-view double-click or Explorer directory change clears it.
+    ; Treat a sufficiently moved native header as a manual resize after the quick-click path was excluded.
     else if (InStr(_winCtrlU, "SysHeader", True) && (abs(lbX1-lbX2) >= 15 || abs(lbY1-lbY2) >= 15)) {
         _SetColumnAutoAlignBlock(_winIdU)
     }
 
+    ; Trace the final click outcome after action routing, before restoring the tracking timers.
     if headerTraceCandidate
         _DebugTrace_ExplorerHeader("header_click_complete"
             , "hwnd=" . _winIdD . " isHeader=" . isColumnHeader
@@ -14478,15 +14852,17 @@ _ProbeExplorerDetailsViewState(targetHwndID                                  ; T
     global k_explorerItemsViewContentEvidenceCondition
     global k_explorerItemsViewLoadingCondition
 
+    ; Reject a missing target before initializing UIA or testing its Details/content state.
     if (!targetHwndID || !WinExist("ahk_id " . targetHwndID))
         return { state: "not_ready", reason: "target_gone" , detailsReady: False, contentReady: False }
+    ; Normalize the transaction limit before constructing the shared readiness probe budget.
     if (transactionTimeout <= 0)
         transactionTimeout := 1
 
     ; Measure setup, loading-message lookup, and timeout restoration separately.
-    probeSetupStartTick := A_TickCount
-    probeSetupElapsedMs := 0
-    loadingLookupElapsedMs := 0
+    probeSetupStartTick             := A_TickCount
+    probeSetupElapsedMs             := 0
+    loadingLookupElapsedMs          := 0
     ; Preserve UIA's connection timeout so this probe can restore it after applying shorter lookup budgets.
     priorConnectionTimeout          := ""
     ; Preserve UIA's transaction timeout so this probe cannot leave later UIA work with its temporary budget.
@@ -14504,12 +14880,14 @@ _ProbeExplorerDetailsViewState(targetHwndID                                  ; T
     ; Track whether the optional #32770 native-control hint was unused, invalid, missed, or resolved successfully.
     preferredTargetState            := "unused"
 
+    ; Initialize UIA only when missing, before any accessibility fallback or content probe.
     if !IsObject(UIA) {
         try
             UIA := UIA_Interface()
         catch e
             UIA := ""
     }
+    ; Return not-ready if UIA remains unavailable before relying on accessibility evidence.
     if !IsObject(UIA)
         return { state: "not_ready", reason: "uia_unavailable" , detailsReady: False, contentReady: False }
 
@@ -14542,9 +14920,11 @@ _ProbeExplorerDetailsViewState(targetHwndID                                  ; T
         ; The current Items View and content evidence are still resolved below.
         ; #32770 always repeats IsDetailsView so it cannot reuse an old panel.
         WinGetClass, targetClass, ahk_id %targetHwndID%
+        ; Reuse previously confirmed Explorer Details mode before repeating the view-mode discovery work.
         if (targetClass == "CabinetWClass" && cabinetDetailsConfirmed) {
             detailsReady  := True
             detailsReason := cabinetDetailsReason
+            ; Supply a diagnostic reason for reused Details proof only if its retained reason was empty.
             if (detailsReason = "")
                 detailsReason := "request_cached"
             detailsCheckReused := True
@@ -14568,6 +14948,7 @@ _ProbeExplorerDetailsViewState(targetHwndID                                  ; T
 
             isDetailsViewElapsedMs := A_TickCount - isDetailsViewStartTick
         }
+        ; Return not-ready without a proven Details view before searching its contents or loading messages.
         if !detailsReady {
             notDetailsResult := { state                          : "not_ready"
                                 , reason                         : "not_details_view"
@@ -14583,6 +14964,7 @@ _ProbeExplorerDetailsViewState(targetHwndID                                  ; T
                                 , itemsViewResolver              : itemsViewResolver
                                 , preferredTargetState           : preferredTargetState }
 
+            ; Attach a resolved native target to the rejection only when both its name and handle were obtained.
             if (resolvedCtrlNN != "" && resolvedCtrlHwnd)
                 notDetailsResult.resolvedTarget := { ctrlNN: resolvedCtrlNN, hwnd: resolvedCtrlHwnd + 0, requestId: requestId }
             return notDetailsResult
@@ -14591,6 +14973,7 @@ _ProbeExplorerDetailsViewState(targetHwndID                                  ; T
         ; #32770 returns the current Items View inspected for Details mode.
         ; CabinetWClass either used COM or reused this request's positive result,
         ; so resolve its current UIA file panel through the shared resolver.
+        ; Resolve an Items View only if Details discovery did not already return one for content checks.
         if !IsObject(itemsEl) {
             itemsViewResolutionStartTick := A_TickCount
             ResolveExplorerItemsView(targetHwndID
@@ -14626,15 +15009,17 @@ _ProbeExplorerDetailsViewState(targetHwndID                                  ; T
                         , itemsViewResolver              : itemsViewResolver
                         , preferredTargetState           : preferredTargetState }
 
+        ; Retain a concrete native recipient in the probe result before testing content readiness.
         if (resolvedCtrlNN != "" && resolvedCtrlHwnd)
-            probeResult.resolvedTarget := { ctrlNN: resolvedCtrlNN
-                , hwnd: resolvedCtrlHwnd + 0, requestId: requestId }
+            probeResult.resolvedTarget := { ctrlNN: resolvedCtrlNN, hwnd: resolvedCtrlHwnd + 0, requestId: requestId }
 
+        ; Stop a missing Items View before querying loading indicators or visible content.
         if !IsObject(itemsEl) {
             probeResult.reason := "items_view_unavailable"
             return probeResult
         }
 
+        ; Honor the shared UIA deadline before starting loading-message discovery.
         if (!_ApplyExplorerUIABudget(uiaDeadlineTick, transactionTimeout)) {
             probeResult.reason := "uia_budget_exhausted"
             return probeResult
@@ -14642,32 +15027,37 @@ _ProbeExplorerDetailsViewState(targetHwndID                                  ; T
 
         ; A visible loading message overrides residual ListItem evidence from the
         ; previous folder, so column sizing waits for Explorer to finish rendering.
-        loadingEvidenceEl := ""
+        loadingEvidenceEl      := ""
         loadingLookupStartTick := A_TickCount
         ; Removable experiment: replace this try block with the descendant call below.
         try {
+            ; Use the configured direct-child loading scan for Explorer before its general loading-search alternative.
             if (targetClass == "CabinetWClass" && k_explorerItemsViewChildrenLoadingEnabled)
-                loadingEvidenceEl := _FindExplorerLoadingMessageChildren(itemsEl, targetHwndID
-                    , requestId, uiaDeadlineTick, transactionTimeout)
+                loadingEvidenceEl := _FindExplorerLoadingMessageChildren(itemsEl, targetHwndID, requestId, uiaDeadlineTick, transactionTimeout)
             else
                 loadingEvidenceEl := itemsEl.FindFirstBy(k_explorerItemsViewLoadingCondition)
         }
         catch e
             loadingEvidenceEl := ""
+
         loadingLookupElapsedMs := A_TickCount - loadingLookupStartTick
+        ; Treat positive loading evidence as not-ready before visible-content evidence can authorize sizing.
         if IsObject(loadingEvidenceEl) {
             ; Debug-only raw-parent comparison tests whether a children-only search
             ; could locate this loading message. Unknown results are not a mismatch.
+            ; Collect loading-parent diagnostics only for a traced request after a loading element was found.
             if (k_debugTraceExplorerCtrlAddEnabled && requestId != "") {
                 loadingParentStartTick := A_TickCount
-                loadingParentMatch := "unknown"
-                loadingParentStatus := "query_failed"
+                loadingParentMatch     := "unknown"
+                loadingParentStatus    := "query_failed"
                 try {
                     loadingParentEl := UIA.RawViewWalker.GetParentElement(loadingEvidenceEl)
                     loadingParentStatus := "parent_unavailable"
+                    ; Compare a loading element's parent only after the parent lookup actually returns an element.
                     if IsObject(loadingParentEl) {
                         loadingParentSame := UIA.CompareElements(loadingParentEl, itemsEl)
                         loadingParentStatus := "compare_failed"
+                        ; Accept a comparison result only when UIA supplied a value, before reporting diagnostic parent identity.
                         if (StrLen(loadingParentSame) > 0) {
                             loadingParentMatch := loadingParentSame ? 1 : 0
                             loadingParentStatus := "ok"
@@ -14686,6 +15076,7 @@ _ProbeExplorerDetailsViewState(targetHwndID                                  ; T
             return probeResult
         }
 
+        ; Recheck remaining UIA budget after loading checks before searching for visible content.
         if (!_ApplyExplorerUIABudget(uiaDeadlineTick, transactionTimeout)) {
             probeResult.reason := "uia_budget_exhausted"
             return probeResult
@@ -14697,9 +15088,11 @@ _ProbeExplorerDetailsViewState(targetHwndID                                  ; T
             contentEvidenceEl := itemsEl.FindFirstBy(k_explorerItemsViewContentEvidenceCondition)
         catch e
             contentEvidenceEl := ""
+
         contentEvidenceLookupElapsedMs := A_TickCount - contentEvidenceLookupStartTick
         probeResult.contentEvidenceLookupElapsedMs := contentEvidenceLookupElapsedMs
 
+        ; Return ready only after Details mode and positive content evidence have passed the earlier loading gates.
         if IsObject(contentEvidenceEl) {
             probeResult.state        := "ready"
             probeResult.reason       := "details_content_visible"
@@ -14722,16 +15115,19 @@ _ProbeExplorerDetailsViewState(targetHwndID                                  ; T
     } finally {
         restoreTimeoutStartTick := A_TickCount
         try {
+            ; Restore a saved transaction timeout after probing only when the UIA object still exists.
             if (priorTransactionTimeout != "" && IsObject(UIA))
                 UIA.TransactionTimeout := priorTransactionTimeout
         } catch e {
         }
         try {
+            ; Restore a saved connection timeout after probing only when the UIA object still exists.
             if (priorConnectionTimeout != "" && IsObject(UIA))
                 UIA.ConnectionTimeout := priorConnectionTimeout
         } catch e {
         }
         restoreTimeoutElapsedMs := A_TickCount - restoreTimeoutStartTick
+        ; Emit extra probe timing only for a request with a trace identity, after timeout restoration.
         if (requestId != "")
             _DebugTrace_ExplorerCtrlAdd("details_probe_extra_timing"
                 , "hwnd=" . targetHwndID . " setupMs=" . probeSetupElapsedMs
@@ -15389,10 +15785,13 @@ ChooseSendCtrlAddTarget(hwndTop, topClass := "", focusedCtrlNN := "", targetScan
 {
     global k_isModernExplorerInReg, k_isWin11
 
+    ; Reject a missing host before reading its class or selecting one of its controls.
     if (!hwndTop)
         return ""
 
+    ; Fill in the host class only when the caller did not supply it, before choosing shell-specific rules.
     if (topClass = "") {
+        ; Prefer the supplied scan's class before performing another native class lookup.
         if (IsObject(targetScan) && targetScan.topClass != "")
             topClass := targetScan.topClass
         else
@@ -15400,17 +15799,22 @@ ChooseSendCtrlAddTarget(hwndTop, topClass := "", focusedCtrlNN := "", targetScan
     }
 
     isShellLike := (topClass == "CabinetWClass" || topClass == "#32770")
+    ; Use focused-control-only selection when no scan exists, before the richer scanned-target priorities below.
     if (!IsObject(targetScan)) {
+        ; Reject an unknown focused control when there is no scan to supply an alternative.
         if (focusedCtrlNN = "")
             return ""
 
+        ; Accept only recognized focused file-view classes before considering their size or returning a target.
         if (InStr(focusedCtrlNN, "SysListView32", True)
          || focusedCtrlNN == "DirectUIHWND4"
          || focusedCtrlNN == "DirectUIHWND6"
          || focusedCtrlNN == "DirectUIHWND8"
          || (allowFocusedDirect23 && (focusedCtrlNN == "DirectUIHWND2" || focusedCtrlNN == "DirectUIHWND3"))) {
+            ; Apply the size safeguard to non-shell hosts before accepting their focused control.
             if (!isShellLike) {
                 ControlGetPos, , , ctrlWidth, ctrlHeight, %focusedCtrlNN%, ahk_id %hwndTop%
+                ; Reject small non-shell controls before treating them as the main file-view recipient.
                 if (ctrlWidth < 400 || ctrlHeight < 180)
                     return ""
             }
@@ -15419,25 +15823,34 @@ ChooseSendCtrlAddTarget(hwndTop, topClass := "", focusedCtrlNN := "", targetScan
         return ""
     }
 
+    ; Prefer a focused native list confirmed by the scan before any DirectUI or fallback recipient.
     if (InStr(focusedCtrlNN, "SysListView32", True) && targetScan.hasSysList)
         return focusedCtrlNN
+    ; Preserve a focused DirectUIHWND4 confirmed by the scan before trying other focused controls.
     if (focusedCtrlNN == "DirectUIHWND4" && targetScan.hasDirect4)
         return focusedCtrlNN
+    ; Preserve a focused DirectUIHWND6 confirmed by the scan after the earlier focused-control priorities.
     if (focusedCtrlNN == "DirectUIHWND6" && targetScan.hasDirect6)
         return focusedCtrlNN
+    ; Preserve a focused DirectUIHWND8 before considering the optionally trusted DirectUIHWND2/3 controls.
     if (focusedCtrlNN == "DirectUIHWND8" && targetScan.hasDirect8)
         return focusedCtrlNN
+    ; Accept focused DirectUIHWND2 only when allowed and confirmed, before trying DirectUIHWND3.
     if (allowFocusedDirect23 && focusedCtrlNN == "DirectUIHWND2" && targetScan.hasDirect2)
         return focusedCtrlNN
+    ; Accept focused DirectUIHWND3 only when allowed and confirmed, before unfocused fallbacks.
     if (allowFocusedDirect23 && focusedCtrlNN == "DirectUIHWND3" && targetScan.hasDirect3)
         return focusedCtrlNN
 
+    ; Reject a scan with no supported content controls before selecting any fallback recipient.
     if (!(targetScan.hasSysList || targetScan.hasDirect2 || targetScan.hasDirect3 || targetScan.hasDirect4 || targetScan.hasDirect6 || targetScan.hasDirect8))
         return ""
 
+    ; Prefer a scanned native list before applying ambiguous DirectUI control-number rules.
     if (targetScan.hasSysList)
         return StrSplit(targetScan.sysListCtrls, A_Space)[1]
 
+    ; Resolve the shell's ambiguous DirectUIHWND2/3-only layout before the ordinary numbered fallbacks.
     if (isShellLike
      && targetScan.hasDirect2
      && targetScan.hasDirect3
@@ -15447,8 +15860,10 @@ ChooseSendCtrlAddTarget(hwndTop, topClass := "", focusedCtrlNN := "", targetScan
         OutHeight2 := 0
         OutHeight3 := 0
 
+        ; Perform the Windows 11-specific measurement before the version-dependent shell fallback selection.
         if k_isWin11 {
             ControlGet, hCtl, Hwnd,, DirectUIHWND2, ahk_id %hwndTop%
+            ; Use the native height only after the rectangle query succeeds; leave the initialized value otherwise.
             if (GetWindowRectEx(hCtl, L, T, R, B))
                 OutHeight2 := B - T
         }
@@ -15456,23 +15871,30 @@ ChooseSendCtrlAddTarget(hwndTop, topClass := "", focusedCtrlNN := "", targetScan
             ControlGetPos, , , , OutHeight2, DirectUIHWND2, ahk_id %hwndTop%, , , ,
         }
 
+        ; Perform the legacy Explorer measurement only for its registry-selected layout before choosing the fallback.
         if (topClass == "CabinetWClass" && !k_isModernExplorerInReg)
             ControlGetPos, , , , OutHeight3, DirectUIHWND3, ahk_id %hwndTop%, , , ,
 
+        ; Choose DirectUIHWND3 for legacy Explorer layouts before the modern DirectUIHWND2 return.
         if (topClass == "CabinetWClass" && (!k_isWin11 || !k_isModernExplorerInReg))
             return "DirectUIHWND3"
 
         return "DirectUIHWND2"
     }
 
+    ; Prefer available DirectUIHWND2 after focused, native-list, and ambiguous-layout routes have finished.
     if (targetScan.hasDirect2)
         return "DirectUIHWND2"
+    ; Try available DirectUIHWND3 only after DirectUIHWND2 was unavailable.
     if (targetScan.hasDirect3)
         return "DirectUIHWND3"
+    ; Try shell DirectUIHWND4 after both lower-numbered fallback controls were unavailable.
     if (isShellLike && targetScan.hasDirect4)
         return "DirectUIHWND4"
+    ; Try shell DirectUIHWND6 after the preceding supported fallbacks did not match.
     if (isShellLike && targetScan.hasDirect6)
         return "DirectUIHWND6"
+    ; Try shell DirectUIHWND8 last before returning that no recipient could be selected.
     if (isShellLike && targetScan.hasDirect8)
         return "DirectUIHWND8"
 
@@ -15767,6 +16189,7 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
     sendCtrlAddStartTick      := A_TickCount
     hasResolvedTarget         := IsObject(resolvedTarget)
 
+    ; Reuse a resolved target's request identity before deciding whether this send should be traced.
     if (traceRequestId = "" && hasResolvedTarget)
         traceRequestId        := resolvedTarget.requestId
 
@@ -15774,6 +16197,7 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
     resolvedCtrl              := hasResolvedTarget ? resolvedTarget.ctrlNN : ""
     resolvedHwnd              := hasResolvedTarget ? resolvedTarget.hwnd : 0
 
+    ; Trace the supplied send context before target validation begins.
     if traceThisCall
         _DebugTrace_ExplorerCtrlAdd("sendctrladd_enter"
                             , "targetHwnd=" . initTargetHwnd
@@ -15788,10 +16212,12 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                             , False, traceRequestId)
 
     ; Keep optional slow diagnostics ahead of all target validation and focus work.
+    ; Collect optional context before validation so slow diagnostic reads stay outside the blocked-input interval.
     if traceThisCall
         _DebugTrace_ExplorerCtrlAddSendContext(initTargetHwnd, "before_target_validation", traceRequestId)
 
     TargetControl     := hasResolvedTarget ? _ValidateResolvedCtrlAddTarget(initTargetHwnd, resolvedTarget) : ""
+    ; Reject an invalid pre-resolved recipient before any fallback can select a different control.
     if (hasResolvedTarget && TargetControl = "") {
         _DebugTrace_ExplorerCtrlAdd("sendctrladd_aborted"
                             , "reason=resolved_target_validation_failed totalElapsedMs="
@@ -15799,6 +16225,7 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
         Return
     }
 
+    ; Query the window class only when the caller did not supply one, before resolving its control route.
     if (initTargetClass == "")
         WinGetClass, lClassCheck, ahk_id %initTargetHwnd%
     Else
@@ -15807,6 +16234,7 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
     initTargetTid := DllCall("user32\GetWindowThreadProcessId", "Ptr", initTargetHwnd, "UInt*", 0, "UInt")
     initFocusedHwnd := initTargetTid ? GetThreadFocusHwnd(initTargetTid) : 0
 
+    ; Trace resolved window context before live foreground and modifier guards.
     if traceThisCall
         _DebugTrace_ExplorerCtrlAdd("sendctrladd_context_resolved"
                             , "elapsedMs=" . (A_TickCount - sendCtrlAddStartTick)
@@ -15816,9 +16244,11 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                             , False, traceRequestId)
 
     WinGet, quickCheckID, ID, A
+    ; Reject a missing or background window before doing focus discovery or injecting input.
     if (quickCheckID != initTargetHwnd || !WinExist("ahk_id " . initTargetHwnd)) {
         SetTimer, SendCtrlAddLabel, Off
         WinGetClass, lClassCheck, ahk_id %initTargetHwnd%
+        ; Record the rejection at this exit so a skipped alignment has a diagnostic reason.
         if traceThisCall
             _DebugTrace_ExplorerCtrlAdd("sendctrladd_aborted"
                                 , "reason=target_not_foreground_or_gone activeHwnd=" . quickCheckID
@@ -15827,20 +16257,25 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                                 , False, traceRequestId)
         Return
     }
+    ; Honor a physically held Shift before any sizing shortcut can acquire unintended modifiers.
     if (GetKeyState("LShift", "P")) {
+        ; Record the rejection at this exit so a skipped alignment has a diagnostic reason.
         if traceThisCall
             _DebugTrace_ExplorerCtrlAdd("sendctrladd_aborted"
                                 , "reason=physical_lshift_held totalElapsedMs="
                                 . (A_TickCount - sendCtrlAddStartTick), False, traceRequestId)
         Return
     }
+    ; Enter focus and sizing work only while physical Shift remains released.
     If (!GetKeyState("LShift","P" )) {
         focusDiscoveryStartTick := A_TickCount
+        ; Discover the original focus only when the caller did not already capture it for restoration.
         if (initFocusedCtrlNN == "") {
             ; Prefer the focused child reported by the target window itself.
             ; Use one immediate mouse lookup when focus is blank or still too
             ; generic and readiness did not already resolve the exact target.
             ControlGetFocus, initFocusedCtrlNN, ahk_id %initTargetHwnd%
+            ; Use the mouse hint only when neither a recipient nor a concrete focused child is known.
             if (TargetControl = "" && (initFocusedCtrlNN == "" || initFocusedCtrlNN == "ShellTabWindowClass1")) {
                 MouseGetPos, , , , initFocusedCtrlNN
 
@@ -15854,6 +16289,7 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
 
                 ; Repeated mouse polling is needed only when no captured scan can
                 ; resolve a pointer that remains over ShellTabWindowClass1.
+                ; Poll an ambiguous shell-tab focus only when no supplied control scan can already resolve it.
                 if (initFocusedCtrlNN == "ShellTabWindowClass1" && !hasScannedTarget) {
                     shellTabProbeDeadline := A_TickCount + k_sendCtrlAddShellTabProbeTimeoutMs
                     while (initFocusedCtrlNN == "ShellTabWindowClass1" && A_TickCount < shellTabProbeDeadline) {
@@ -15863,6 +16299,7 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                 }
             }
         }
+        ; Record focus-discovery timing after discovery, before resolving the recipient.
         if traceThisCall
             _DebugTrace_ExplorerCtrlAdd("sendctrladd_focus_discovery"
                                 , "elapsedMs=" . (A_TickCount - focusDiscoveryStartTick)
@@ -15870,8 +16307,10 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                                 . " targetAlreadyResolved=" . (TargetControl != "")
                                 , False, traceRequestId)
 
+        ; Recheck the foreground and button after focus discovery, before resolving a file-view recipient.
         if (GetKeyState("LButton","P") || WinExist("A") != initTargetHwnd || !WinExist("ahk_id " . initTargetHwnd))
         {
+            ; Record the rejection at this exit so a skipped alignment has a diagnostic reason.
             if traceThisCall
                 _DebugTrace_ExplorerCtrlAdd("sendctrladd_aborted"
                                     , "reason=pre_target_resolution_guard lbutton="
@@ -15883,8 +16322,10 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
         }
 
         targetResolutionStartTick := A_TickCount
+        ; Resolve a recipient only if pre-resolved validation did not already provide one.
         if (TargetControl = "")
             TargetControl := GetSendCtrlAddTargetCtrl(initTargetHwnd, initFocusedCtrlNN, lClassCheck, targetScan)
+        ; Record target-resolution timing before the following live-context recheck.
         if traceThisCall
             _DebugTrace_ExplorerCtrlAdd("sendctrladd_target_resolution"
                                 , "elapsedMs=" . (A_TickCount - targetResolutionStartTick)
@@ -15892,8 +16333,10 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                                 . " targetCtrl=[" . TargetControl . "]"
                                 , False, traceRequestId)
 
+        ; Recheck live input and foreground after target resolution before performing sizing work.
         if (GetKeyState("LButton","P") || WinExist("A") != initTargetHwnd || !WinExist("ahk_id " . initTargetHwnd))
         {
+            ; Record the rejection at this exit so a skipped alignment has a diagnostic reason.
             if traceThisCall
                 _DebugTrace_ExplorerCtrlAdd("sendctrladd_aborted"
                                     , "reason=post_target_resolution_guard lbutton="
@@ -15904,8 +16347,10 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
             Return
         }
 
+        ; Reject an empty recipient together with stale input/window state before selecting a sizing route.
         if (GetKeyState("LButton","P") || TargetControl == "" || WinExist("A") != initTargetHwnd || !WinExist("ahk_id " . initTargetHwnd))
         {
+            ; Record the rejection at this exit so a skipped alignment has a diagnostic reason.
             if traceThisCall
                 _DebugTrace_ExplorerCtrlAdd("sendctrladd_aborted"
                                     , "reason=missing_or_invalid_target targetCtrl=[" . TargetControl . "]"
@@ -15922,10 +16367,13 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
         ; injecting Ctrl. Navigation still uses the existing shell-readiness
         ; wait. Native failures stop here to preserve zero-width columns.
         ; Disabling the feature flag retains the original focus-and-chord path.
+        ; Prefer native ListView sizing before focus-and-shortcut routes so hidden columns remain protected.
         if (k_useNativeSysListViewColumnAutoFit && InStr(TargetControl, "SysListView32", True)) {
+            ; Wait for shell navigation readiness before sending native column-width messages when requested.
             if (waitForExplorerLoad && (lClassCheck == "CabinetWClass" || lClassCheck == "#32770")) {
                 explorerLoadStartTick := A_TickCount
                 WaitForExplorerLoad(initTargetHwnd, (TargetControl == initFocusedCtrlNN), False)
+                ; Record the completed load wait before attempting focus or native sizing.
                 if traceThisCall
                     _DebugTrace_ExplorerCtrlAdd("sendctrladd_explorer_load_wait"
                                         , "elapsedMs=" . (A_TickCount - explorerLoadStartTick)
@@ -15935,6 +16383,7 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
 
                 nativeAutoFitStartTick := A_TickCount
                 nativeAutoFitFailureInfo := ""
+                ; Collect native failure details only for a traced send; both branches use the same sizing operation.
                 if traceThisCall
                     nativeAutoFitSucceeded := _TryAutoFitResolvedSysListView(initTargetHwnd
                         , TargetControl, k_nativeSysListViewColumnAutoFitMode, nativeAutoFitFailureInfo)
@@ -15942,13 +16391,16 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                     nativeAutoFitSucceeded := _TryAutoFitResolvedSysListView(initTargetHwnd , TargetControl, k_nativeSysListViewColumnAutoFitMode)
 
                 nativeAutoFitFailureTrace := ""
+                ; Format native failure fields only after a traced native attempt actually supplied them.
                 if (traceThisCall && IsObject(nativeAutoFitFailureInfo) && nativeAutoFitFailureInfo.HasKey("stage")) {
                     nativeAutoFitFailureTrace := " failureStage=" . nativeAutoFitFailureInfo.stage
                     for failureKey, failureValue in nativeAutoFitFailureInfo {
+                        ; Skip the stage field here because it was already included before the remaining failure details.
                         if (failureKey != "stage")
                             nativeAutoFitFailureTrace .= " " . failureKey . "=" . failureValue
                     }
                 }
+                ; Record the native result before deciding whether this send completed successfully.
                 if traceThisCall
                     _DebugTrace_ExplorerCtrlAdd("native_autofit_result"
                                         , "elapsedMs=" . (A_TickCount - nativeAutoFitStartTick)
@@ -15957,7 +16409,9 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                                         . " targetCtrl=[" . TargetControl . "]"
                                         . nativeAutoFitFailureTrace
                                         , False, traceRequestId)
+            ; Finish immediately after native success so the keyboard-sizing routes below cannot run too.
             if nativeAutoFitSucceeded {
+                ; Record successful native completion immediately before leaving the keyboard route unused.
                 if traceThisCall
                     _DebugTrace_ExplorerCtrlAdd("sendctrladd_complete"
                                         , "outcome=native_autofit totalElapsedMs="
@@ -15969,27 +16423,34 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
         }
 
 
+        ; Try the known DirectUIHWND3 shell route before the other shell-control fallbacks.
         if (TargetControl == "DirectUIHWND3" && (lClassCheck == "#32770" || lClassCheck == "CabinetWClass")) {
+            ; Wait for the requested shell load before focusing the DirectUIHWND3 recipient.
             if (waitForExplorerLoad) {
                 explorerLoadStartTick := A_TickCount
                 WaitForExplorerLoad(initTargetHwnd, False, True)
+                ; Record the completed load wait before attempting focus or native sizing.
                 if traceThisCall
                     _DebugTrace_ExplorerCtrlAdd("sendctrladd_explorer_load_wait"
                                         , "elapsedMs=" . (A_TickCount - explorerLoadStartTick)
                                         . " branch=DirectUIHWND3 targetCtrl=[" . TargetControl . "]"
                                         , False, traceRequestId)
             }
+            ; Verify focus when a recipient was pre-resolved or differs from the originally focused control.
             if (hasResolvedTarget || TargetControl != initFocusedCtrlNN) {
 
                 focusStartTick := A_TickCount
                 focusSucceeded := _EnsureFocusedCtrlAddTarget(initTargetHwnd, TargetControl , resolvedHwnd, hasResolvedTarget, 60, 15, lClassCheck)
+                ; Record focus verification before deciding whether it is safe to continue.
                 if traceThisCall
                     _DebugTrace_ExplorerCtrlAdd("sendctrladd_focus_result"
                                         , "elapsedMs=" . (A_TickCount - focusStartTick)
                                         . " succeeded=" . focusSucceeded
                                         . " branch=DirectUIHWND3 targetCtrl=[" . TargetControl . "]"
                                         , False, traceRequestId)
+                ; Stop after a failed DirectUIHWND3 focus attempt before a shortcut can reach the wrong child.
                 if !focusSucceeded {
+                    ; Record the rejection at this exit so a skipped alignment has a diagnostic reason.
                     if traceThisCall
                         _DebugTrace_ExplorerCtrlAdd("sendctrladd_aborted"
                                             , "reason=focus_failed branch=DirectUIHWND3"
@@ -16001,27 +16462,34 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                 }
             }
         }
+        ; Try the known DirectUIHWND2 shell route after DirectUIHWND3 did not match.
         else if (TargetControl == "DirectUIHWND2" && (lClassCheck == "#32770" || lClassCheck == "CabinetWClass")) {
+            ; Wait for the requested shell load before focusing the DirectUIHWND2 recipient.
             if (waitForExplorerLoad) {
                 explorerLoadStartTick := A_TickCount
                 WaitForExplorerLoad(initTargetHwnd, True, False)
+                ; Record the completed load wait before attempting focus or native sizing.
                 if traceThisCall
                     _DebugTrace_ExplorerCtrlAdd("sendctrladd_explorer_load_wait"
                                         , "elapsedMs=" . (A_TickCount - explorerLoadStartTick)
                                         . " branch=DirectUIHWND2 targetCtrl=[" . TargetControl . "]"
                                         , False, traceRequestId)
             }
+            ; Verify this recipient's focus before the shared send path can inject the sizing chord.
             if (hasResolvedTarget || TargetControl != initFocusedCtrlNN) {
 
                 focusStartTick := A_TickCount
                 focusSucceeded := _EnsureFocusedCtrlAddTarget(initTargetHwnd, TargetControl , resolvedHwnd, hasResolvedTarget, 60, 15, lClassCheck)
+                ; Record focus verification before deciding whether it is safe to continue.
                 if traceThisCall
                     _DebugTrace_ExplorerCtrlAdd("sendctrladd_focus_result"
                                         , "elapsedMs=" . (A_TickCount - focusStartTick)
                                         . " succeeded=" . focusSucceeded
                                         . " branch=DirectUIHWND2 targetCtrl=[" . TargetControl . "]"
                                         , False, traceRequestId)
+                ; Stop after a failed DirectUIHWND2 focus attempt before the shared shortcut path.
                 if !focusSucceeded {
+                    ; Record the rejection at this exit so a skipped alignment has a diagnostic reason.
                     if traceThisCall
                         _DebugTrace_ExplorerCtrlAdd("sendctrladd_aborted"
                                             , "reason=focus_failed branch=DirectUIHWND2"
@@ -16033,30 +16501,37 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                 }
             }
         }
+        ; Use the general shell route only after the two known DirectUI control routes did not match.
         else if (lClassCheck == "CabinetWClass" || lClassCheck == "#32770") {
+            ; Wait for remaining shell readiness before focusing or sending through the fallback route.
             if (waitForExplorerLoad) {
                 ; This fallback shell branch already resolved a real content target.
                 ; Skip the slower UIA focus-confirmation part when focus is already
                 ; on that target and only the content-readiness wait still matters.
                 explorerLoadStartTick := A_TickCount
                 WaitForExplorerLoad(initTargetHwnd, (TargetControl == initFocusedCtrlNN), False)
+                ; Record the completed load wait before attempting focus or native sizing.
                 if traceThisCall
                     _DebugTrace_ExplorerCtrlAdd("sendctrladd_explorer_load_wait"
                         , "elapsedMs=" . (A_TickCount - explorerLoadStartTick)
                         . " branch=shell_fallback targetCtrl=[" . TargetControl . "]"
                         , False, traceRequestId)
             }
+            ; Verify the fallback recipient when captured identity or a focus change makes that necessary.
             if (hasResolvedTarget || TargetControl != initFocusedCtrlNN) {
 
                 focusStartTick := A_TickCount
                 focusSucceeded := _EnsureFocusedCtrlAddTarget(initTargetHwnd, TargetControl , resolvedHwnd, hasResolvedTarget, 60, 15, lClassCheck)
+                ; Record focus verification before deciding whether it is safe to continue.
                 if traceThisCall
                     _DebugTrace_ExplorerCtrlAdd("sendctrladd_focus_result"
                         , "elapsedMs=" . (A_TickCount - focusStartTick)
                         . " succeeded=" . focusSucceeded
                         . " branch=shell_fallback targetCtrl=[" . TargetControl . "]"
                         , False, traceRequestId)
+                ; Reject failed shell focus before allowing the common shortcut-send block.
                 if !focusSucceeded {
+                    ; Record the rejection at this exit so a skipped alignment has a diagnostic reason.
                     if traceThisCall
                         _DebugTrace_ExplorerCtrlAdd("sendctrladd_aborted"
                             , "reason=focus_failed branch=shell_fallback"
@@ -16069,19 +16544,24 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
             }
         }
         else {
+            ; For non-shell targets, verify focus before applying the process-specific failure exception.
             if (hasResolvedTarget || TargetControl != initFocusedCtrlNN) {
                 focusStartTick := A_TickCount
                 focusSucceeded := _EnsureFocusedCtrlAddTarget(initTargetHwnd, TargetControl , resolvedHwnd, hasResolvedTarget, 60, 15, lClassCheck)
+                ; Record focus verification before deciding whether it is safe to continue.
                 if traceThisCall
                     _DebugTrace_ExplorerCtrlAdd("sendctrladd_focus_result"
                         , "elapsedMs=" . (A_TickCount - focusStartTick)
                         . " succeeded=" . focusSucceeded
                         . " branch=non_shell targetCtrl=[" . TargetControl . "]"
                         , False, traceRequestId)
+                ; Inspect the target process only after ordinary non-shell focus verification failed.
                 if !focusSucceeded {
                     ; Everything accepts Ctrl+NumpadAdd while Edit1 is focused whereas most other applications don't
                     WinGet, focusFailureProcess, ProcessName, ahk_id %initTargetHwnd%
+                    ; Reject failed focus for other processes; the existing Everything exception is considered only here.
                     if (focusFailureProcess != "Everything.exe") {
+                        ; Record the rejection at this exit so a skipped alignment has a diagnostic reason.
                         if traceThisCall
                             _DebugTrace_ExplorerCtrlAdd("sendctrladd_aborted"
                                 , "reason=focus_failed branch=non_shell"
@@ -16091,6 +16571,7 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                                 , False, traceRequestId)
                         Return
                     }
+                    ; Record the existing process exception before entering the common send guards.
                     if traceThisCall
                         _DebugTrace_ExplorerCtrlAdd("sendctrladd_focus_failure_tolerated"
                             , "process=" . focusFailureProcess
@@ -16100,8 +16581,10 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
             }
         }
 
+        ; Recheck the recipient, foreground, and button immediately before the common shortcut route.
         if (GetKeyState("LButton","P") || TargetControl == "" || WinExist("A") != initTargetHwnd || !WinExist("ahk_id " . initTargetHwnd))
         {
+            ; Record the rejection at this exit so a skipped alignment has a diagnostic reason.
             if traceThisCall
                 _DebugTrace_ExplorerCtrlAdd("sendctrladd_aborted"
                     , "reason=final_pre_send_guard targetCtrl=[" . TargetControl . "]"
@@ -16112,6 +16595,7 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
             Return
         }
 
+        ; Send the chord only to supported list/DirectUI recipients after all target and focus guards.
         if (InStr(TargetControl, "SysListView32", True) || InStr(TargetControl,  "DirectUIHWND", True)) {
             ; Retain the actual recipient through tree-focus restoration. Only this
             ; send's epoch may seed widths after the chord and cleanup finish.
@@ -16120,6 +16604,7 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
             BeginBlockKeys()
             try {
                 ctrlNumpadAddStartTick := A_TickCount
+                ; Trace the intended recipient immediately before invalidating widths and sending the chord.
                 if traceThisCall
                     _DebugTrace_ExplorerCtrlAdd("ctrl_numpadadd_send"
                         , "targetCtrl=[" . TargetControl . "]"
@@ -16129,12 +16614,14 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                 columnWidthSendEpoch := _ColumnWidthCacheState().epoch
                 Send, ^{NumpadAdd}
                 columnWidthSendIssued := True
+                ; Trace the issued chord before considering restoration of the original focus.
                 if traceThisCall
                     _DebugTrace_ExplorerCtrlAdd("ctrl_numpadadd_sent"
                         , "elapsedMs=" . (A_TickCount - ctrlNumpadAddStartTick)
                         . " targetCtrl=[" . TargetControl . "]"
                         , False, traceRequestId)
 
+                ; Consider focus restoration only when an original edit/tree control differed from the sizing recipient.
                 If ((InStr(initFocusedCtrlNN,"Edit",True)
                   || (restoreTreeFocus && InStr(initFocusedCtrlNN,"Tree",True)))
                  && initFocusedCtrlNN != TargetControl) {
@@ -16144,11 +16631,14 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                     restoreNeeded := True
                     currentFocusedCtrlNN := ""
                     currentFocusedHwnd := ""
+                    ; Use the captured target thread first to check whether original focus is already restored.
                     if (initTargetTid) {
                         currentFocusedHwnd := GetThreadFocusHwnd(initTargetTid)
+                        ; Skip restoration when the live focused HWND already equals the captured original child.
                         if (initFocusedHwnd && currentFocusedHwnd = initFocusedHwnd)
                             restoreNeeded := False
                     }
+                    ; Fall back to a control-name focus query only if the HWND check still requires restoration.
                     if (restoreNeeded) {
                         ; A failed focus query skips restoration; the finally block still releases input.
                         focusQuerySucceeded := True
@@ -16159,16 +16649,20 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                         catch {
                             focusQuerySucceeded := False
                         }
+                        ; Stop on a failed focus query rather than guessing; the enclosing finally still releases input.
                         if (!focusQuerySucceeded) {
+                            ; Record why restoration stops here before finally releases the remaining input state.
                             if traceThisCall
                                 _DebugTrace_ExplorerCtrlAdd("focus_restore_skipped"
                                     , "reason=focus_query_failed targetHwnd=" . initTargetHwnd
                                     , False, traceRequestId)
                             Return
                         }
+                        ; Skip restoration when the fallback control-name check already matches the original focus.
                         if (currentFocusedCtrlNN = initFocusedCtrlNN)
                             restoreNeeded := False
                     }
+                    ; Trace the completed restoration decision before adding any restoration delay.
                     if traceThisCall
                         _DebugTrace_ExplorerCtrlAdd("focus_restore_decision"
                             , "elapsedMs=" . (A_TickCount - focusRestoreDecisionStartTick)
@@ -16179,16 +16673,20 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                             . " currentFocusCtrl=[" . currentFocusedCtrlNN . "]"
                             , False, traceRequestId)
 
+                    ; Delay and restore focus only after both checks show restoration is still needed.
                     if (restoreNeeded) {
                         focusRestoreDelayStartTick := A_TickCount
                         sleep, 125
                         EndBlockKeys()
+                        ; Record the completed restoration delay before rechecking foreground and held input.
                         if traceThisCall
                             _DebugTrace_ExplorerCtrlAdd("focus_restore_delay"
                                 , "elapsedMs=" . (A_TickCount - focusRestoreDelayStartTick)
                                 , False, traceRequestId)
 
+                        ; Recheck physical input and foreground after the restoration delay, before changing focus.
                         if (GetKeyState("LButton","P") || WinExist("A") != initTargetHwnd) {
+                            ; Record why restoration stops here before finally releases the remaining input state.
                             if traceThisCall
                                 _DebugTrace_ExplorerCtrlAdd("focus_restore_skipped"
                                     , "reason=lbutton_or_foreground_changed lbutton="
@@ -16201,6 +16699,7 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
 
                         ; Use bounded focus+verify instead of 200 iterations.
                         focusRestoreStartTick := A_TickCount
+                        ; Prefer the still-live original HWND before falling back to control-name focus restoration.
                         if (initFocusedHwnd && DllCall("user32\IsWindow", "Ptr", initFocusedHwnd, "Int")) {
                             focusRestoreMethod := "hwnd"
                             focusRestoreSucceeded := EnsureFocusedHwnd(initFocusedHwnd, 120, 15)
@@ -16209,6 +16708,7 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                             focusRestoreMethod := "ctrlnn"
                             focusRestoreSucceeded := EnsureFocusedCtrlTarget(initTargetHwnd , initFocusedCtrlNN, 120, 15, lClassCheck)
                         }
+                        ; Record the restoration result after the focus attempt, before final modifier cleanup.
                         if traceThisCall
                             _DebugTrace_ExplorerCtrlAdd("focus_restore_result"
                                 , "elapsedMs=" . (A_TickCount - focusRestoreStartTick)
@@ -16226,9 +16726,11 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                 EndBlockKeys()
                 ManagedModifierCleanup("Ctrl", initTargetHwnd, 6)
 
+                ; Reseed widths only after a chord was issued and no newer operation replaced its cache ownership.
                 if (columnWidthSendIssued && _ColumnWidthCacheState().epoch == columnWidthSendEpoch)
                     _RequestColumnWidthRefresh(initTargetHwnd, columnWidthCtrlHwnd, "resolved_auto_align", True)
 
+                ; Trace cleanup and send completion only after input has been released and reseeding considered.
                 if traceThisCall {
                     _DebugTrace_ExplorerCtrlAdd("modifier_cleanup_complete"
                         , "elapsedMs=" . (A_TickCount - modifierCleanupStartTick)
@@ -16245,10 +16747,12 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                 }
 
                 ; Input and Ctrl cleanup must finish before any optional slow snapshot.
+                ; Collect post-send context only after a chord was issued and keyboard/modifier cleanup has finished.
                 if (traceThisCall && columnWidthSendIssued)
                     _DebugTrace_ExplorerCtrlAddSendContext(initTargetHwnd, "after_input_cleanup", traceRequestId)
             }
         }
+        ; Record the rejection at this exit so a skipped alignment has a diagnostic reason.
         else if traceThisCall
             _DebugTrace_ExplorerCtrlAdd("sendctrladd_aborted"
                 , "reason=unsupported_target_control targetCtrl=[" . TargetControl . "]"
@@ -16629,15 +17133,18 @@ _RefreshColumnWidthCache(request) {
     global k_debugTraceExplorerCtrlAddEnabled, k_useColumnWidthResizeComparison
 
     state := _ColumnWidthCacheState()
+    ; Drop disabled or superseded refreshes before spending their remaining lifetime on another read.
     if (!k_useColumnWidthResizeComparison || request.epoch != state.epoch || request.id != state.refreshId)
         return
 
+    ; Stop at the request deadline before checking readiness or starting any provider work.
     if (A_TickCount >= request.deadline) {
         state.callback := ""
         _DebugTrace_ExplorerHeader("column_width_refresh_stopped", "source=" . request.source . " reason=deadline" . _FormatColumnWidthRefreshTrace(request), True, 0, True)
         return
     }
 
+    ; Wait for foreground and quiet input before reading widths that could otherwise capture an active edit.
     if (!(foregroundReady := IsForegroundWindow(request.hwnd)) || (leftHeld := GetKeyState("LButton", "P"))
         || (rightHeld := GetKeyState("RButton", "P")) || (middleHeld := GetKeyState("MButton", "P"))
         || (x1Held := GetKeyState("XButton1", "P")) || (x2Held := GetKeyState("XButton2", "P")) || A_TimeIdleKeyboard < 75) {
@@ -16649,11 +17156,14 @@ _RefreshColumnWidthCache(request) {
     }
     ; Navigation can replace DirectUI children after the request was queued.
     ; Resolve each attempt without focusing controls or probing accessibility.
+    ; Resolve the current Explorer pane on each attempt when navigation may replace its child control.
     if request.followCurrentView {
         target := _ResolveColumnWidthRefreshTarget(request.hwnd)
+        ; Discard target-resolution results if a newer operation arrived during that lookup.
         if (request.epoch != state.epoch || request.id != state.refreshId)
             return
 
+        ; Retry a temporarily missing pane before attempting a width read on an unavailable target.
         if !IsObject(target) {
             _NoteColumnWidthRefreshTrace(request, "target_unresolved", "targetWaits")
             request.previous := ""
@@ -16661,6 +17171,7 @@ _RefreshColumnWidthCache(request) {
             return
         }
 
+        ; Discard the old stability candidate when the resolved control changes, before comparing new samples.
         if (!IsObject(request.target) || request.target.ctrlHwnd != target.ctrlHwnd)
             request.previous := ""
 
@@ -16670,21 +17181,27 @@ _RefreshColumnWidthCache(request) {
     _NoteColumnWidthRefreshTrace(request, "", "readCount")
     readStartTick := A_TickCount
     snapshot      := _CaptureColumnWidthSnapshot(request.target, captureReason)
+    ; Reject a provider result superseded during its read before updating retry state or cache contents.
     if (request.epoch != state.epoch || request.id != state.refreshId)
         return
 
     ; A completed read ends a failure streak, even if later input rejects it.
+    ; Reset read-failure backoff after a completed read, even if input checks reject that sample next.
     if IsObject(snapshot)
         request.failureDelayMs := 75
+    ; Reject reads interrupted by input before considering stability or publishing a baseline.
     if !_IsColumnWidthReadInputValid(snapshot, readStartTick, inputReason) {
         _NoteColumnWidthRefreshTrace(request, IsObject(snapshot) ? inputReason : captureReason
             , IsObject(snapshot) ? "inputWaits" : "failedReads")
+        ; Clear the retained baseline only when the read itself failed, rather than merely being interrupted.
         if !IsObject(snapshot) {
             priorCritical := A_IsCritical
             Critical, On
             previousSnapshot := state.snapshot
+            ; Clear failed-read state only while this request still owns the current operation and refresh token.
             if (request.epoch == state.epoch && request.id == state.refreshId) {
                 state.snapshot := ""
+                ; Trace the failed-read invalidation after it happens without adding another provider query.
                 if k_debugTraceExplorerCtrlAddEnabled
                     _DebugTrace_ExplorerHeader("column_width_cache_invalidated"
                         , "cause=" . captureReason . " action=cleared epoch=" . request.epoch . " refreshId=" . request.id
@@ -16697,6 +17214,7 @@ _RefreshColumnWidthCache(request) {
         return
     }
 
+    ; Require a second matching sample when stability was requested, before publishing the candidate.
     if (request.stable && (!IsObject(request.previous)
         || _CompareColumnWidthSnapshots(request.previous, snapshot, reason) != "unchanged")) {
         _NoteColumnWidthRefreshTrace(request, !IsObject(request.previous) ? "awaiting_second_sample"
@@ -16707,9 +17225,11 @@ _RefreshColumnWidthCache(request) {
         return
     }
 
+    ; Finalize the refresh only after publication accepts the completed current sample.
     if _PublishColumnWidthSnapshot(snapshot, request.epoch, readStartTick, request.id, publishReason) {
         priorCritical := A_IsCritical
         Critical, On
+        ; Clear the callback only if publication did not lose ownership to a newer refresh.
         if (state.epoch == request.epoch && state.refreshId == request.id) {
             state.target := request.target
             state.callback := ""
@@ -16717,6 +17237,7 @@ _RefreshColumnWidthCache(request) {
         }
         Critical, %priorCritical%
         _NoteColumnWidthRefreshTrace(request, "published")
+        ; Emit the completion summary only for requests that collected diagnostic counters.
         if IsObject(request.trace)
             _DebugTrace_ExplorerHeader("column_width_refresh_completed"
                 , "source=" . request.source . _FormatColumnWidthRefreshTrace(request), True, 0, True)
@@ -16958,21 +17479,26 @@ _CaptureNativeColumnWidths(listViewHwnd, timeoutMs := 75, budgetMs := 250, ByRef
 
         failureInfo := ""
         readStartTick := A_TickCount
+        ; Reject unusable time limits before issuing any cross-window ListView messages.
         if (timeoutMs < 1 || budgetMs < 1) {
             failureInfo := {stage: "invalid_read_budget"}
             return ""
         }
+        ; Reject other control classes before applying native report-view message assumptions.
         if (GetWindowClassName(listViewHwnd) != "SysListView32") {
             failureInfo := {stage: "not_native_report_view", listViewHwnd: listViewHwnd}
             return ""
         }
+        ; Start optional report-view timing immediately before probing the control's view mode.
         if traceStartMs
             detailsStartMs := _ColumnWidthTraceClock()
         isDetails := IsSysListViewReportView(listViewHwnd)
+        ; Finish optional report-view timing after the probe and before rejecting unsupported views.
         if traceStartMs {
             detailsEndMs := _ColumnWidthTraceClock()
             detailsResult := isDetails
         }
+        ; Require Details/report mode before reading a header or column widths.
         if (!isDetails) {
             failureInfo := {stage: "not_native_report_view", listViewHwnd: listViewHwnd}
             return ""
@@ -16980,8 +17506,10 @@ _CaptureNativeColumnWidths(listViewHwnd, timeoutMs := 75, budgetMs := 250, ByRef
 
         deadlineTick := readStartTick + budgetMs
         headerHwnd := 0
+        ; Require a successful header query before using the returned native handle.
         if !_ReadNativeColumnMessage(listViewHwnd, LVM_GETHEADER, 0, deadlineTick, timeoutMs, headerHwnd, failureInfo)
             return ""
+        ; Validate header class and ownership before asking that control for its column count.
         if (GetWindowClassName(headerHwnd) != "SysHeader32"
             || !DllCall("user32\IsChild", "Ptr", listViewHwnd, "Ptr", headerHwnd, "Int")) {
             failureInfo := {stage: "invalid_native_header", headerHwnd: headerHwnd}
@@ -16989,8 +17517,10 @@ _CaptureNativeColumnWidths(listViewHwnd, timeoutMs := 75, budgetMs := 250, ByRef
         }
 
         columnCount := 0
+        ; Require a completed count query before allocating and filling the width map.
         if !_ReadNativeColumnMessage(headerHwnd, HDM_GETITEMCOUNT, 0, deadlineTick, timeoutMs, columnCount, failureInfo)
             return ""
+        ; Reject empty or implausibly large counts before entering the per-column read loop.
         if (columnCount < 1 || columnCount > 512) {
             failureInfo := {stage: "invalid_column_count", columnCount: columnCount}
             return ""
@@ -17000,6 +17530,7 @@ _CaptureNativeColumnWidths(listViewHwnd, timeoutMs := 75, budgetMs := 250, ByRef
         Loop, %columnCount% {
             columnIdx := A_Index - 1
             columnWidth := 0
+            ; Stop on a failed column read so a partial map cannot become a completed baseline.
             if !_ReadNativeColumnMessage(listViewHwnd, LVM_GETCOLUMNWIDTH, columnIdx, deadlineTick, timeoutMs, columnWidth, failureInfo) {
                 failureInfo.columnIdx := columnIdx
                 return ""
@@ -17009,11 +17540,14 @@ _CaptureNativeColumnWidths(listViewHwnd, timeoutMs := 75, budgetMs := 250, ByRef
 
         ; Reject a changed header, column count, or view mode during this read.
         finalHeaderHwnd := 0
+        ; Re-read header identity after collecting widths to detect a view replaced during the read.
         if !_ReadNativeColumnMessage(listViewHwnd, LVM_GETHEADER, 0, deadlineTick, timeoutMs, finalHeaderHwnd, failureInfo)
             return ""
         finalColumnCount := 0
+        ; Re-read the column count before accepting the collected widths as one view snapshot.
         if !_ReadNativeColumnMessage(headerHwnd, HDM_GETITEMCOUNT, 0, deadlineTick, timeoutMs, finalColumnCount, failureInfo)
             return ""
+        ; Reject changed header/count/view mode after the final checks, before returning a completed record.
         if (finalHeaderHwnd != headerHwnd || finalColumnCount != columnCount
             || GetWindowClassName(listViewHwnd) != "SysListView32" || !IsSysListViewReportView(listViewHwnd)) {
             failureInfo := {stage: "native_view_changed_during_read"}
@@ -17023,6 +17557,7 @@ _CaptureNativeColumnWidths(listViewHwnd, timeoutMs := 75, budgetMs := 250, ByRef
         return {columnCount: columnCount, elapsedMs: A_TickCount - readStartTick
             , headerHwnd: headerHwnd, listViewHwnd: listViewHwnd, widths: widths}
     } finally {
+        ; Report optional timing after the native read attempt has finished, including early exits.
         if traceStartMs
             _DebugTrace_ColumnWidthTiming("native", listViewHwnd, traceStartMs, detailsStartMs, detailsEndMs
                 , detailsResult, readOk, readOk ? columnCount : 0)
@@ -17148,26 +17683,32 @@ AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 7
 
     failureInfo := ""
 
+    ; Reject missing or stale window handles before sending any native control messages.
     if (!listViewHwnd || !DllCall("user32\IsWindow", "Ptr", listViewHwnd, "Int")) {
         failureInfo := { stage: "invalid_listview_hwnd", listViewHwnd: listViewHwnd }
         return False
     }
 
     listViewClass := GetWindowClassName(listViewHwnd)
+    ; Require the native ListView class before applying ListView-specific sizing messages.
     if (listViewClass != "SysListView32") {
         failureInfo := { stage: "unexpected_listview_class", listViewHwnd: listViewHwnd
             , actualClass: listViewClass }
         return False
     }
+    ; Require report mode before treating the control as a multi-column file view.
     if !IsSysListViewReportView(listViewHwnd) {
         failureInfo := { stage: "not_report_view", listViewHwnd: listViewHwnd }
         return False
     }
 
+    ; Choose content sizing first when explicitly requested, before interpreting header-based modes.
     if (mode = "content")
         requestedWidth := LVSCW_AUTOSIZE
+    ; Choose header sizing after content mode did not match, allowing native final-column fill behavior.
     else if (mode = "header")
         requestedWidth := LVSCW_AUTOSIZE_USEHEADER
+    ; Accept header-no-fill mode after the ordinary modes; its final-column special case is applied later.
     else if (mode = "header_no_fill")
         requestedWidth := LVSCW_AUTOSIZE_USEHEADER
     else {
@@ -17176,6 +17717,7 @@ AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 7
     }
 
     headerHwnd := 0
+    ; Require a completed header query before trusting the ListView's column structure.
     if !DllCall("user32\SendMessageTimeoutW"
         , "Ptr", listViewHwnd, "UInt", LVM_GETHEADER, "Ptr", 0, "Ptr", 0
         , "UInt", SMTO_ABORTIFHUNG_AND_BLOCK, "UInt", timeoutMs, "Ptr*", headerHwnd, "Ptr")
@@ -17184,6 +17726,7 @@ AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 7
             , timeoutMs: timeoutMs }
         return False
     }
+    ; Reject a missing header after the query, before requesting its item count.
     if (!headerHwnd || !DllCall("user32\IsWindow", "Ptr", headerHwnd, "Int")) {
         failureInfo := { stage: "lvm_getheader_invalid", listViewHwnd: listViewHwnd
             , headerHwnd: headerHwnd }
@@ -17191,6 +17734,7 @@ AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 7
     }
 
     columnCount := 0
+    ; Require a completed header count before starting any column writes.
     if !DllCall("user32\SendMessageTimeoutW"
         , "Ptr", headerHwnd, "UInt", HDM_GETITEMCOUNT, "Ptr", 0, "Ptr", 0
         , "UInt", SMTO_ABORTIFHUNG_AND_BLOCK, "UInt", timeoutMs, "Ptr*", columnCount, "Ptr")
@@ -17199,6 +17743,7 @@ AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 7
             , headerHwnd: headerHwnd, timeoutMs: timeoutMs }
         return False
     }
+    ; Stop an empty view before invalidating the width cache or entering the resize loop.
     if (columnCount < 1) {
         failureInfo := { stage: "no_columns", listViewHwnd: listViewHwnd
             , headerHwnd: headerHwnd, columnCount: columnCount }
@@ -17211,6 +17756,7 @@ AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 7
             columnIndex              := A_Index - 1
             ; Read live width before any write, including the final-column minimum.
             currentWidth := 0
+            ; Read each live width before writing so hidden columns can be recognized safely.
             if !DllCall("user32\SendMessageTimeoutW"
                 , "Ptr", listViewHwnd, "UInt", LVM_GETCOLUMNWIDTH
                 , "Ptr", columnIndex, "Ptr", 0
@@ -17221,12 +17767,14 @@ AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 7
                 return False
             }
             ; Width zero is a successful read of a hidden column, not a failure.
+            ; Preserve a zero-width hidden column before either normal sizing or the minimum-width adjustment.
             if (currentWidth = 0)
                 continue
 
             isHeaderNoFillLastColumn := (mode = "header_no_fill" && columnIndex = columnCount - 1)
             columnWidth              := isHeaderNoFillLastColumn ? LVSCW_AUTOSIZE : requestedWidth
             messageResult            := 0
+            ; Require the resize message to complete before interpreting its application result.
             if !DllCall("user32\SendMessageTimeoutW"
                 , "Ptr", listViewHwnd, "UInt", LVM_SETCOLUMNWIDTH
                 , "Ptr", columnIndex, "Ptr", columnWidth
@@ -17236,14 +17784,17 @@ AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 7
                     , columnIndex: columnIndex, columnWidth: columnWidth, timeoutMs: timeoutMs }
                 return False
             }
+            ; Reject a completed but refused resize before applying a final-column minimum.
             if (!messageResult) {
                 failureInfo := { stage: "lvm_setcolumnwidth_rejected", listViewHwnd: listViewHwnd
                     , columnIndex: columnIndex, columnWidth: columnWidth
                     , messageResult: messageResult }
                 return False
             }
+            ; Apply the configured minimum only to the logical final column when header-no-fill sizing reaches it.
             if (isHeaderNoFillLastColumn && k_headerNoFillLastColumnMinWidth > 0) {
                 columnPixelWidth := 0
+                ; Read the resulting width before deciding whether the configured minimum needs a second write.
                 if !DllCall("user32\SendMessageTimeoutW"
                     , "Ptr", listViewHwnd, "UInt", LVM_GETCOLUMNWIDTH
                     , "Ptr", columnIndex, "Ptr", 0
@@ -17253,9 +17804,11 @@ AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 7
                         , columnIndex: columnIndex, timeoutMs: timeoutMs }
                     return False
                 }
+                ; Apply the minimum only after the successful read proves the final column is too narrow.
                 if (columnPixelWidth < k_headerNoFillLastColumnMinWidth) {
                     columnWidth := k_headerNoFillLastColumnMinWidth
                     messageResult := 0
+                    ; Require the minimum-width update to complete before interpreting its application result.
                     if !DllCall("user32\SendMessageTimeoutW"
                         , "Ptr", listViewHwnd, "UInt", LVM_SETCOLUMNWIDTH
                         , "Ptr", columnIndex, "Ptr", columnWidth
@@ -17265,6 +17818,7 @@ AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 7
                             , columnIndex: columnIndex, columnWidth: columnWidth, timeoutMs: timeoutMs }
                         return False
                     }
+                    ; Reject a completed but refused minimum-width update before reporting overall success.
                     if (!messageResult) {
                         failureInfo := { stage: "lvm_setcolumnwidth_min_rejected", listViewHwnd: listViewHwnd
                             , columnIndex: columnIndex, columnWidth: columnWidth
@@ -18613,11 +19167,13 @@ _BuildLiveResizePeerHwndIDs(draggedHwndID, displayNumber, edgeHit, sharedEdgeTol
 ; Apply the live-resize partner updates, preserving partial-axis WinMove calls
 ; when shared-edge sync is only supposed to affect width or height.
 _ApplyLiveResizeSyncTbcMoves(tbcMoves) {
+    ; Reject an empty move plan before scanning for axis-specific updates or opening a deferred batch.
     if (!IsObject(tbcMoves) || !tbcMoves.MaxIndex())
         return false
 
     hasAxisSpecificMove := false
     for tbcIndex, tbcMove in tbcMoves {
+        ; Detect an axis-specific move before choosing a batch API that would otherwise write all four bounds.
         if (tbcMove.axis = "horizontal" || tbcMove.axis = "vertical") {
             hasAxisSpecificMove := true
             break
@@ -18629,13 +19185,16 @@ _ApplyLiveResizeSyncTbcMoves(tbcMoves) {
     ; must not pass a size at all. If any tbc move is axis-specific, apply the
     ; whole set with WinMove so blank parameters preserve the untouched axis
     ; exactly.
+    ; Apply axis-aware WinMove calls when any entry needs untouched coordinates preserved, before full-rectangle batching.
     if (hasAxisSpecificMove) {
         for tbcIndex, tbcMove in tbcMoves {
             tbcAxis   := tbcMove.axis
             tbcHwndID := tbcMove.hwnd
 
+            ; Handle a horizontal-only entry before the vertical or full-rectangle alternatives.
             if (tbcAxis = "horizontal") {
                 tbcX := tbcMove.x
+                ; Preserve width for a move-only horizontal entry before considering a horizontal resize.
                 if (tbcMove.moveOnly) {
                     WinMove, ahk_id %tbcHwndID%, , %tbcX%
                     continue
@@ -18646,8 +19205,10 @@ _ApplyLiveResizeSyncTbcMoves(tbcMoves) {
                 continue
             }
 
+            ; Handle a vertical-only entry after the horizontal case did not apply.
             if (tbcAxis = "vertical") {
                 tbcY := tbcMove.y
+                ; Preserve height for a move-only vertical entry before considering a vertical resize.
                 if (tbcMove.moveOnly) {
                     WinMove, ahk_id %tbcHwndID%, , , %tbcY%
                     continue
@@ -18674,6 +19235,7 @@ _ApplyLiveResizeSyncTbcMoves(tbcMoves) {
 
     swpFlags := SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER
     hdwp := DllCall("BeginDeferWindowPos", "Int", tbcMoves.MaxIndex(), "Ptr")
+    ; Populate a deferred window-position batch only after its native allocation succeeds.
     if (hdwp) {
         for tbcIndex, tbcMove in tbcMoves {
             hdwp := DllCall("DeferWindowPos"
@@ -18686,10 +19248,12 @@ _ApplyLiveResizeSyncTbcMoves(tbcMoves) {
                 , "Int", tbcMove.h
                 , "UInt", swpFlags
                 , "Ptr")
+            ; Stop filling a failed deferred batch before attempting to commit an invalid batch handle.
             if (!hdwp)
                 break
         }
 
+        ; Return after a successful batch commit so the per-window fallback does not repeat those moves.
         if (hdwp && DllCall("EndDeferWindowPos", "Ptr", hdwp))
             return true
     }
@@ -18797,6 +19361,7 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
     validPartners     := []
 
     displayNumber := GetWindowDisplayNumber(lButtonResizeSyncDraggedHwnd)
+    ; Use live work-area bounds first so later partner moves can respect the monitor edges.
     if GetMonitorRectangleByDisplayNumber(displayNumber, true, monInfoLeft, monInfoTop, monInfoRight, monInfoBottom) {
         haveMonitorWorkArea := true
     }
@@ -18811,11 +19376,13 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
         ; windows like Explorer that repaint more expensively.
         shouldMovePartner  := false
 
+        ; Skip missing partner windows before reading or planning changes to their geometry.
         if (!partnerHwndID || !WinExist("ahk_id " . partnerHwndID))
             continue
 
         ; partnerOffsetX / partnerOffsetY convert between the visual outer edges
         ; we reason about and the window rect coordinates WinMove expects.
+        ; Require current partner geometry before calculating a move or resize.
         if !WinGetPosEx(partnerHwndID, partnerX, partnerY, partnerW, partnerH, partnerOffsetX, partnerOffsetY)
             continue
 
@@ -18823,12 +19390,15 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
         currentPartnerY := partnerY
         currentPartnerW := partnerW - 2*Abs(partnerOffsetX)
         currentPartnerH := partnerH - 2*Abs(partnerOffsetY) - 1
+        ; Use the saved width only when the current width is unavailable.
         if (currentPartnerW <= 0)
             currentPartnerW := partnerW
+        ; Use the saved height only when the current height is unavailable.
         if (currentPartnerH <= 0)
             currentPartnerH := partnerH
 
         ghostCardInfo := partnerInfo.ghostCardInfo
+        ; Use preview bounds when available so this plan follows the displayed drag geometry.
         if (usePreviewGeometry && IsObject(ghostCardInfo)) {
             currentPartnerX := ghostCardInfo.x
             currentPartnerY := ghostCardInfo.y
@@ -18836,7 +19406,9 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
             currentPartnerH := ghostCardInfo.h
         }
 
+        ; Handle a dragged right edge before the other edge directions.
         if (lButtonResizeSyncHit = HTRIGHT) {
+            ; For a peer, extend its right edge while retaining its recorded opposite edge.
             if (partnerRole = "peer") {
                 ; Same-side peers keep their far-left edge fixed and directly
                 ; mirror the dragged right edge so the whole column stays the
@@ -18849,6 +19421,7 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                 partnerTouchesTopOrBottom := false
                 partnerTouchesWorkAreaRight := false
 
+                ; Classify work-area contact only when valid monitor bounds were obtained.
                 if (haveMonitorWorkArea) {
                     currentBottomEdge := currentPartnerY + currentPartnerH
                     partnerTouchesTopOrBottom := (   Abs(currentPartnerY - monInfoTop) <= liveResizeMoveSupportTolerance
@@ -18856,7 +19429,9 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                     partnerTouchesWorkAreaRight := (Abs(currentRightEdge - monInfoRight) <= liveResizeMoveSupportTolerance)
                 }
 
+                ; Prefer moving a top- or bottom-docked partner before considering a resize.
                 if (   haveMonitorWorkArea && partnerTouchesTopOrBottom) {
+                    ; Keep a right-docked partner against the work-area edge by resizing it.
                     if (partnerTouchesWorkAreaRight) {
                         ; Preserve an existing monitor-right dock: the follower's
                         ; right edge stays fixed while its left edge follows the
@@ -18869,6 +19444,7 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                         ; width while its full rect fits. Once its far edge reaches
                         ; the monitor right, pin that edge and resize instead.
                         projectedRightEdge := draggedRightEdge + currentPartnerW
+                        ; Fall back to resizing when preserving the partner width would move it off-screen.
                         if (projectedRightEdge > monInfoRight) {
                             targetLeftEdge  := draggedRightEdge
                             targetRightEdge := monInfoRight
@@ -18877,6 +19453,7 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                             targetMoveX       := draggedRightEdge + partnerOffsetX
                             usedMoveOnlyPartnerHandling := true
                             shouldMovePartner := (partnerX != targetMoveX)
+                            ; Queue the move-only operation only when the partner bounds actually change.
                             if (shouldMovePartner)
                                 tbcMoves.Push({ axis: "horizontal", hwnd: partnerHwndID, moveOnly: true, partnerInfo: partnerInfo, x: targetMoveX })
                         }
@@ -18890,19 +19467,24 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                 }
             }
 
+            ; Build a resize operation only when move-only handling did not already resolve this partner.
             if (!usedMoveOnlyPartnerHandling) {
                 targetOuterWidth  := targetRightEdge - targetLeftEdge
+                ; Reject a collapsed or inverted horizontal span before converting it to a window width.
                 if (targetOuterWidth <= 0)
                     continue
 
                 targetMoveX       := targetLeftEdge + partnerOffsetX
                 targetMoveWidth   := targetOuterWidth + 2*Abs(partnerOffsetX)
                 shouldMovePartner := (partnerX != targetMoveX || partnerW != targetMoveWidth)
+                ; Queue the horizontal resize only when its calculated bounds differ.
                 if (shouldMovePartner)
                     tbcMoves.Push({ axis: "horizontal", hwnd: partnerHwndID, partnerInfo: partnerInfo, w: targetMoveWidth, x: targetMoveX })
             }
         }
+        ; Handle a dragged left edge after ruling out a right-edge drag.
         else if (lButtonResizeSyncHit = HTLEFT) {
+            ; For a peer, move its left edge while retaining its recorded opposite edge.
             if (partnerRole = "peer") {
                 ; Same-side peers keep their far-right edge fixed and directly
                 ; mirror the dragged left edge so the whole column stays the
@@ -18915,6 +19497,7 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                 partnerTouchesTopOrBottom := false
                 partnerTouchesWorkAreaLeft := false
 
+                ; Classify work-area contact only when monitor bounds are available.
                 if (haveMonitorWorkArea) {
                     currentBottomEdge := currentPartnerY + currentPartnerH
                     partnerTouchesTopOrBottom := (   Abs(currentPartnerY - monInfoTop) <= liveResizeMoveSupportTolerance
@@ -18922,7 +19505,9 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                     partnerTouchesWorkAreaLeft := (Abs(currentLeftEdge - monInfoLeft) <= liveResizeMoveSupportTolerance)
                 }
 
+                ; Prefer moving a top- or bottom-docked partner before resizing it.
                 if (   haveMonitorWorkArea && partnerTouchesTopOrBottom) {
+                    ; Keep a left-docked partner against the work-area edge by resizing it.
                     if (partnerTouchesWorkAreaLeft) {
                         ; Preserve an existing monitor-left dock: the follower's
                         ; left edge stays fixed while its right edge follows the
@@ -18935,6 +19520,7 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                         ; width while its full rect fits. Once its far edge reaches
                         ; the monitor left, pin that edge and resize instead.
                         projectedLeftEdge := draggedX - currentPartnerW
+                        ; Fall back to resizing when preserving the partner width would cross the left work-area edge.
                         if (projectedLeftEdge < monInfoLeft) {
                             targetLeftEdge  := monInfoLeft
                             targetRightEdge := draggedX
@@ -18944,6 +19530,7 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                             targetMoveX       := targetLeftEdge + partnerOffsetX
                             usedMoveOnlyPartnerHandling := true
                             shouldMovePartner := (partnerX != targetMoveX)
+                            ; Queue the move-only operation only when its target bounds differ.
                             if (shouldMovePartner)
                                 tbcMoves.Push({ axis: "horizontal", hwnd: partnerHwndID, moveOnly: true, partnerInfo: partnerInfo, x: targetMoveX })
                         }
@@ -18957,19 +19544,24 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                 }
             }
 
+            ; Calculate a resize only when the partner was not handled as a move.
             if (!usedMoveOnlyPartnerHandling) {
                 targetOuterWidth  := targetRightEdge - targetLeftEdge
+                ; Reject a nonpositive horizontal span before creating a resize operation.
                 if (targetOuterWidth <= 0)
                     continue
 
                 targetMoveX       := targetLeftEdge + partnerOffsetX
                 targetMoveWidth   := targetOuterWidth + 2*Abs(partnerOffsetX)
                 shouldMovePartner := (partnerX != targetMoveX || partnerW != targetMoveWidth)
+                ; Queue the horizontal resize only when it changes the partner geometry.
                 if (shouldMovePartner)
                     tbcMoves.Push({ axis: "horizontal", hwnd: partnerHwndID, partnerInfo: partnerInfo, w: targetMoveWidth, x: targetMoveX })
             }
         }
+        ; Handle a dragged bottom edge after the horizontal edge cases.
         else if (lButtonResizeSyncHit = HTBOTTOM) {
+            ; For a peer, extend its bottom edge while retaining its recorded opposite edge.
             if (partnerRole = "peer") {
                 ; Same-side peers keep their far-top edge fixed and directly
                 ; mirror the dragged bottom edge so the whole row stays the
@@ -18983,6 +19575,7 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                 partnerTouchesLeftOrRight := false
                 partnerTouchesWorkAreaBottom := false
 
+                ; Classify work-area contact only after obtaining valid monitor bounds.
                 if (haveMonitorWorkArea) {
                     ; Limit move-first behavior to a left- or right-docked
                     ; follower. Ordinary vertically stacked windows retain the
@@ -18992,7 +19585,9 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                     partnerTouchesWorkAreaBottom := (Abs(currentBottomEdge - monInfoBottom) <= liveResizeMoveSupportTolerance)
                 }
 
+                ; Prefer moving a left- or right-docked partner before resizing it.
                 if (   haveMonitorWorkArea && partnerTouchesLeftOrRight) {
+                    ; Keep a bottom-docked partner against the work-area edge by resizing it.
                     if (partnerTouchesWorkAreaBottom) {
                         ; Preserve an existing monitor-bottom dock: the follower's
                         ; bottom edge stays fixed while its top follows the dragged
@@ -19005,6 +19600,7 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                         ; height while its full rect fits. Once its far edge reaches
                         ; the monitor bottom, pin that edge and resize instead.
                         projectedBottomEdge := draggedBottomEdge + currentPartnerH
+                        ; Fall back to resizing when preserving the partner height would cross the bottom work-area edge.
                         if (projectedBottomEdge > monInfoBottom) {
                             targetTopEdge    := draggedBottomEdge
                             targetBottomEdge := monInfoBottom
@@ -19013,6 +19609,7 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                             targetMoveY       := draggedBottomEdge
                             usedMoveOnlyPartnerHandling := true
                             shouldMovePartner := (currentPartnerY != targetMoveY)
+                            ; Queue the move-only operation only when the partner geometry changes.
                             if (shouldMovePartner)
                                 tbcMoves.Push({ axis: "vertical", hwnd: partnerHwndID, moveOnly: true, partnerInfo: partnerInfo, y: targetMoveY })
                         }
@@ -19026,8 +19623,10 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                 }
             }
 
+            ; Calculate a vertical resize only when move-only handling did not apply.
             if (!usedMoveOnlyPartnerHandling) {
                 targetOuterHeight := targetBottomEdge - targetTopEdge
+                ; Reject a collapsed or inverted vertical span before deriving the window height.
                 if (targetOuterHeight <= 0)
                     continue
 
@@ -19037,11 +19636,14 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                 ; lands one pixel short after the frame-offset math is applied.
                 targetMoveHeight  := targetOuterHeight + 2*Abs(partnerOffsetY) + 1
                 shouldMovePartner := (partnerY != targetMoveY || partnerH != targetMoveHeight)
+                ; Queue the vertical resize only when its calculated bounds differ.
                 if (shouldMovePartner)
                     tbcMoves.Push({ axis: "vertical", h: targetMoveHeight, hwnd: partnerHwndID, partnerInfo: partnerInfo, y: targetMoveY })
             }
         }
+        ; Handle a dragged top edge after the other supported edge directions.
         else if (lButtonResizeSyncHit = HTTOP) {
+            ; For a peer, move its top edge while retaining its recorded opposite edge.
             if (partnerRole = "peer") {
                 ; Same-side peers keep their far-bottom edge fixed and directly
                 ; mirror the dragged top edge so the whole row stays the same
@@ -19055,13 +19657,16 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                 partnerTouchesLeftOrRight := false
                 partnerTouchesWorkAreaTop := false
 
+                ; Classify work-area contact only when valid monitor bounds are available.
                 if (haveMonitorWorkArea) {
                     partnerTouchesLeftOrRight := (   Abs(currentPartnerX - monInfoLeft) <= liveResizeMoveSupportTolerance
                                                   || Abs(currentRightEdge - monInfoRight) <= liveResizeMoveSupportTolerance)
                     partnerTouchesWorkAreaTop := (Abs(currentPartnerY - monInfoTop) <= liveResizeMoveSupportTolerance)
                 }
 
+                ; Prefer moving a left- or right-docked partner before resizing it.
                 if (   haveMonitorWorkArea && partnerTouchesLeftOrRight) {
+                    ; Keep a top-docked partner against the work-area edge by resizing it.
                     if (partnerTouchesWorkAreaTop) {
                         ; Preserve an existing monitor-top dock: Window #1's
                         ; top stays fixed while its bottom follows Window #2's
@@ -19075,6 +19680,7 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                         ; proposed move reaches the monitor top, pin that edge
                         ; and resize the remaining height instead.
                         projectedTopEdge := draggedY - currentPartnerH
+                        ; Fall back to resizing when preserving the partner height would cross the top work-area edge.
                         if (projectedTopEdge < monInfoTop) {
                             targetTopEdge    := monInfoTop
                             targetBottomEdge := draggedY
@@ -19083,6 +19689,7 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                             targetMoveY       := projectedTopEdge
                             usedMoveOnlyPartnerHandling := true
                             shouldMovePartner := (currentPartnerY != targetMoveY)
+                            ; Queue the move-only operation only when its target bounds differ.
                             if (shouldMovePartner)
                                 tbcMoves.Push({ axis: "vertical", hwnd: partnerHwndID, moveOnly: true, partnerInfo: partnerInfo, y: targetMoveY })
                         }
@@ -19094,8 +19701,10 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                 }
             }
 
+            ; Build a vertical resize only when this partner was not already handled as a move.
             if (!usedMoveOnlyPartnerHandling) {
                 targetOuterHeight := targetBottomEdge - targetTopEdge
+                ; Reject a nonpositive vertical span before creating the resize operation.
                 if (targetOuterHeight <= 0)
                     continue
 
@@ -19104,6 +19713,7 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
                 ; including the +1 pixel bottom-edge compensation.
                 targetMoveHeight  := targetOuterHeight + 2*Abs(partnerOffsetY) + 1
                 shouldMovePartner := (partnerY != targetMoveY || partnerH != targetMoveHeight)
+                ; Queue the vertical resize only when it changes the partner geometry.
                 if (shouldMovePartner)
                     tbcMoves.Push({ axis: "vertical", h: targetMoveHeight, hwnd: partnerHwndID, partnerInfo: partnerInfo, y: targetMoveY })
             }
@@ -19111,6 +19721,7 @@ _BuildLButtonResizeSyncMovePlan(draggedX, draggedY, draggedW, draggedH, usePrevi
         else
             return false
 
+        ; Record that this plan changes a partner after its edge-specific operation is decided.
         if (shouldMovePartner)
             didResizeAny := true
 
@@ -19726,20 +20337,25 @@ TryStartLButtonResizeSync(xPos := "", yPos := "", hwnd := "") {
     static HTRIGHT  := 11  ; Non-client right resize border.
     static HTTOP    := 12  ; Non-client top resize border.
 
+    ; Capture missing mouse/window inputs before resolving the top-level dragged window.
     if (xPos = "" || yPos = "" || hwnd = "")
         MouseGetPos, xPos, yPos, hwnd
 
+    ; Reject a missing window before asking Windows for its root ancestor.
     if (!hwnd)
         return false
 
     draggedHwndID := DllCall("GetAncestor", "Ptr", hwnd, "UInt", 2, "Ptr")
+    ; Require a root window before reading frame bounds or determining its resize edge.
     if (!draggedHwndID)
         return false
 
+    ; Require live dragged-window bounds before deriving any partner geometry.
     if !WinGetPosEx(draggedHwndID, draggedX, draggedY, draggedW, draggedH)
         return false
 
     edgeHit := _GetReliableResizeEdgeHit(xPos, yPos, draggedHwndID)
+    ; Accept only straight resize edges before creating a synchronization attempt or scanning partners.
     if (edgeHit != HTLEFT && edgeHit != HTRIGHT && edgeHit != HTTOP && edgeHit != HTBOTTOM)
         return false
 
@@ -19750,6 +20366,7 @@ TryStartLButtonResizeSync(xPos := "", yPos := "", hwnd := "") {
         . " mouse=" . xPos . "," . yPos . " edgeHit=" . edgeHit
         . " rect=" . draggedX . "," . draggedY . "," . draggedW . "," . draggedH)
 
+    ; Request optional monitor-lookup diagnostics before deciding whether the resolved display is usable.
     if (k_debugTraceLButtonResizeSyncEnabled) {
         displayNumber := GetWindowDisplayNumber(draggedHwndID, monitorLookupDetails)
         _DebugTrace_LButtonResizeSync("monitor_lookup"
@@ -19757,6 +20374,7 @@ TryStartLButtonResizeSync(xPos := "", yPos := "", hwnd := "") {
             . " " . monitorLookupDetails)
     } else
         displayNumber := GetWindowDisplayNumber(draggedHwndID)
+    ; Reject an unresolved display before partner searches can use the wrong monitor's geometry.
     if (displayNumber < 1) {
         _DebugTrace_LButtonResizeSync("setup_rejected"
             , "id=" . traceId . " reason=display_unavailable")
@@ -19775,6 +20393,7 @@ TryStartLButtonResizeSync(xPos := "", yPos := "", hwnd := "") {
     liveResizeEdgeTouchTolerance      := 10
     suppressVerticalFullHeightCluster := (edgeHit = HTTOP || edgeHit = HTBOTTOM)
 
+    ; Reject top/bottom resizing of a full-height window before assembling an unsupported vertical cluster.
     if (   suppressVerticalFullHeightCluster && _IsFullMonitorHeightWindow(draggedHwndID, displayNumber)) {
         _DebugTrace_LButtonResizeSync("setup_rejected"
             , "id=" . traceId . " reason=full_height_vertical_edge display=" . displayNumber)
@@ -19782,18 +20401,23 @@ TryStartLButtonResizeSync(xPos := "", yPos := "", hwnd := "") {
     }
 
     partnerSearchMode := ""
+    ; Map a left-edge drag to right-edge partners before checking the other drag directions.
     if (edgeHit = HTLEFT)
         partnerSearchMode := "right"
+    ; Map a right-edge drag to left-edge partners after the left-edge case did not match.
     else if (edgeHit = HTRIGHT)
         partnerSearchMode := "left"
+    ; Map a top-edge drag to bottom-edge partners after horizontal directions were excluded.
     else if (edgeHit = HTTOP)
         partnerSearchMode := "bottom"
+    ; Map a bottom-edge drag to top-edge partners after the preceding edge cases did not match.
     else if (edgeHit = HTBOTTOM)
         partnerSearchMode := "top"
 
     lButtonResizeSyncPartners := []
     resizeTargetHwndMap := {}
     sameSidePeerHwndIDs := _BuildLiveResizePeerHwndIDs(draggedHwndID, displayNumber, edgeHit, liveResizePeerEdgeTolerance, liveResizePeerGapTolerance)
+    ; Retain at least the dragged window as the peer-search anchor when peer discovery yields no list.
     if (!IsObject(sameSidePeerHwndIDs) || !sameSidePeerHwndIDs.MaxIndex())
         sameSidePeerHwndIDs := [draggedHwndID]
 
@@ -19805,9 +20429,11 @@ TryStartLButtonResizeSync(xPos := "", yPos := "", hwnd := "") {
     ; the same column or row stay aligned while the opposite-side partners react
     ; to the shared boundary movement.
     for sameSidePeerIndex, sameSidePeerHwndID in sameSidePeerHwndIDs {
+        ; Skip empty peers and the dragged window itself before adding same-side followers.
         if (!sameSidePeerHwndID || sameSidePeerHwndID = draggedHwndID)
             continue
 
+        ; Require each peer's bounds before recording its fixed edge or adding it to the move session.
         if !WinGetPosEx(sameSidePeerHwndID, sameSidePeerX, sameSidePeerY, sameSidePeerW, sameSidePeerH)
             continue
 
@@ -19822,30 +20448,39 @@ TryStartLButtonResizeSync(xPos := "", yPos := "", hwnd := "") {
     }
 
     for sameSidePeerIndex, sameSidePeerHwndID in sameSidePeerHwndIDs {
+        ; Re-read each peer's live geometry before searching for windows on its opposite side.
         if !WinGetPosEx(sameSidePeerHwndID, sameSidePeerX, sameSidePeerY, sameSidePeerW, sameSidePeerH)
             continue
 
         partnerHwndIDs := Find2DEdgePartnerWindows(sameSidePeerHwndID, displayNumber, liveResizeEdgeTouchTolerance, 1, 100, 100, partnerSearchMode, liveResizeEdgeGapTolerance, sameSidePeerX, sameSidePeerY, sameSidePeerW, sameSidePeerH)
+        ; Skip anchors without opposite-side candidates before entering the partner-validation loop.
         if (!IsObject(partnerHwndIDs) || !partnerHwndIDs.MaxIndex())
             continue
 
         for partnerIndex, partnerHwndID in partnerHwndIDs {
+            ; Skip empty candidate handles before applying identity and geometry filters.
             if (!partnerHwndID)
                 continue
+            ; Exclude the dragged window from its own opposite-side partner list before other membership checks.
             if (partnerHwndID = draggedHwndID)
                 continue
             partnerIsFullHeight := _IsFullMonitorHeightWindow(partnerHwndID, displayNumber)
+            ; Exclude full-height partners from top/bottom clusters before assigning their synchronization role.
             if (   suppressVerticalFullHeightCluster && partnerIsFullHeight)
                 continue
+            ; Avoid adding an existing same-side peer as an opposite-side follower.
             if (sameSidePeerHwndMap.HasKey(partnerHwndID))
                 continue
+            ; Reject a duplicate target before reading its bounds or adding another move entry.
             if (resizeTargetHwndMap.HasKey(partnerHwndID))
                 continue
+            ; Require the candidate's current bounds before testing whether its shared-edge geometry is suitable.
             if !WinGetPosEx(partnerHwndID, partnerX, partnerY, partnerW, partnerH)
                 continue
 
             ; A shared edge alone is insufficient: require nested perpendicular
             ; spans so a diagonal partial overlap cannot join the resize group.
+            ; Require the partner's orthogonal layout before retaining a fixed edge and adding the follower.
             if !_IsLiveResizePartnerOrthogonal(sameSidePeerX, sameSidePeerY, sameSidePeerW, sameSidePeerH, partnerX, partnerY, partnerW, partnerH, partnerSearchMode, liveResizeEdgeTouchTolerance)
                 continue
 
@@ -19862,6 +20497,7 @@ TryStartLButtonResizeSync(xPos := "", yPos := "", hwnd := "") {
         }
     }
 
+    ; Stop a session with no eligible followers before enabling previews, transparency state, or its watcher.
     if (!lButtonResizeSyncPartners.MaxIndex()) {
         _DebugTrace_LButtonResizeSync("setup_rejected"
             , "id=" . traceId . " reason=no_eligible_partners display=" . displayNumber)
@@ -20216,13 +20852,17 @@ _MoveWindowFrame(animation) {
     currentAnimation               := animations[targetHwnd]
     targetWindowExists             := DllCall("IsWindow", "Ptr", targetHwnd)
 
+    ; Reject a stale animation or closed window before computing or applying another rectangle.
     if (!IsObject(currentAnimation)
         || currentAnimation.requestId != animation.requestId
         || !targetWindowExists) {
+        ; Trace the ownership rejection before removing this callback's timer.
         if (k_debugTraceTaskbarExplorerMoveEnabled) {
             ; Identify the rejected ownership or window-state condition before deleting this callback's timer.
+            ; Distinguish a missing registration before checking whether another request replaced it.
             if !IsObject(currentAnimation)
                 abortReason := "registry_missing"
+            ; Identify a replacement request after ruling out a missing registration; otherwise the window closed.
             else if (currentAnimation.requestId != animation.requestId)
                 abortReason := "superseded_request"
             else
@@ -20231,9 +20871,11 @@ _MoveWindowFrame(animation) {
             _DebugTrace_AppendTaskbarExplorerMove("frame aborted requestId=" . animation.requestId . " hWnd=" . targetHwnd
                 . " reason=" . abortReason)
         }
+        ; Delete the stale callback only when a timer object exists, before clearing its saved reference.
         if IsObject(timerCallback)
             SetTimer, % timerCallback, Delete
         animation.timerCallback := ""
+        ; Remove registry state only if the rejected callback still owns it, preserving a newer animation.
         if (IsObject(currentAnimation) && currentAnimation.requestId == animation.requestId) {
             animations.Delete(targetHwnd)
         }
@@ -20241,6 +20883,7 @@ _MoveWindowFrame(animation) {
     }
 
     ; Record a valid timer callback before computing its target rectangle.
+    ; Trace an accepted callback before entering the uninterruptible frame calculation.
     if (k_debugTraceTaskbarExplorerMoveEnabled)
         _DebugTrace_AppendTaskbarExplorerMove("frame entered requestId=" . animation.requestId . " hWnd=" . targetHwnd)
 
@@ -20249,6 +20892,7 @@ _MoveWindowFrame(animation) {
 
     ; Account for A_TickCount wraparound so elapsed time remains valid in long-running scripts.
     elapsedMs := A_TickCount - animation.startTick
+    ; Repair a wrapped tick distance before dividing elapsed time by the animation duration.
     if (elapsedMs < 0)
         ; Restore the unsigned 32-bit tick distance after the counter wraps through zero.
         elapsedMs += 0x100000000
@@ -20279,6 +20923,7 @@ _MoveWindowFrame(animation) {
     ; Divide elapsed time by duration and cap it to obtain the elapsed-time fraction.
     progress      := Min(1, elapsedMs / animation.durationMs)
     ; Use constant-speed frames only when the caller explicitly requested linear movement.
+    ; Use linear easing only when requested, before applying the default smoothstep formula otherwise.
     if (animation.easingMode == "linear")
         easedProgress := progress
     ; Preserve cubic ease-in-out for every caller that did not request a different motion profile.
@@ -20295,6 +20940,7 @@ _MoveWindowFrame(animation) {
     frameY          := Round(animation.startY + ((animation.targetY - animation.startY) * easedProgress))
 
     ; Limit delayed timer frames when the caller supplied a maximum visible rectangle change.
+    ; Calculate a frame-step limit only for capped animations, after obtaining the elapsed-time target.
     if (animation.maxFrameDeltaPx != "") {
         ; Start with the larger size difference because AutoHotkey v1 Max() accepts exactly two values.
         largestFrameDeltaPx := Max(Abs(frameHeight - animation.lastFrameHeight), Abs(frameWidth - animation.lastFrameWidth))
@@ -20302,6 +20948,7 @@ _MoveWindowFrame(animation) {
         largestFrameDeltaPx := Max(largestFrameDeltaPx, Abs(frameX - animation.lastFrameX))
         ; Include the vertical difference so the common scale ratio also limits Y movement.
         largestFrameDeltaPx := Max(largestFrameDeltaPx, Abs(frameY - animation.lastFrameY))
+        ; Scale back an excessive step before WinMove so every rectangle component shares the same limit.
         if (largestFrameDeltaPx > animation.maxFrameDeltaPx) {
             ; Scale the ideal frame back toward the last rendered rectangle so a delayed timer cannot visibly jump ahead.
             frameDeltaRatio := animation.maxFrameDeltaPx / largestFrameDeltaPx
@@ -20328,24 +20975,29 @@ _MoveWindowFrame(animation) {
     Critical, Off
 
     ; Record the applied rectangle without logging window content, so delayed or capped movement is measurable.
+    ; Trace the applied rectangle after releasing the frame's critical section.
     if (k_debugTraceTaskbarExplorerMoveEnabled)
         _DebugTrace_AppendTaskbarExplorerMove("frame applied requestId=" . animation.requestId . " hWnd=" . targetHwnd
             . " elapsedMs=" . elapsedMs . " progress=" . Round(progress, 3)
             . " rect=(" . frameX . "," . frameY . "," . frameWidth . "," . frameHeight . ")")
 
     ; A frame-capped animation can outlast its nominal duration; finalize only when the exact target rectangle was rendered.
+    ; Keep the timer active until the exact destination is rendered, including frames delayed by the step cap.
     if (frameHeight != animation.targetHeight || frameWidth != animation.targetWidth
         || frameX != animation.targetX || frameY != animation.targetY)
         return
 
+    ; Delete the completed frame timer before removing the animation registration and calling completion.
     if IsObject(timerCallback)
         SetTimer, % timerCallback, Delete
     completionCallback := animation.completionCallback
     animations.Delete(targetHwnd)
     animation.timerCallback := ""
     ; Record completion so the final-frame trace can be separated from a timer that remains active.
+    ; Trace exact completion after timer/registry cleanup and before invoking user completion work.
     if (k_debugTraceTaskbarExplorerMoveEnabled)
         _DebugTrace_AppendTaskbarExplorerMove("frame completed requestId=" . animation.requestId . " hWnd=" . targetHwnd)
+    ; Invoke completion only when a callback object exists, after the animation has released ownership.
     if IsObject(completionCallback)
         completionCallback.Call()
 }
@@ -20357,34 +21009,43 @@ MoveWindow(hWnd, targetX, targetY, targetWidth := "", targetHeight := "", durati
     static nextRequestId := 0
 
     ; Validate the window and its current bounds before creating timer-owned animation state.
+    ; Reject a closed window before obtaining start bounds or creating timer-owned animation state.
     if !DllCall("IsWindow", "Ptr", hWnd) {
         ; Record a rejected request because an invalid HWND cannot receive a timer-owned WinMove.
+        ; Trace the invalid-window rejection before returning without scheduling any frame.
         if (k_debugTraceTaskbarExplorerMoveEnabled)
             _DebugTrace_AppendTaskbarExplorerMove("registration rejected hWnd=" . hWnd . " reason=window_closed")
         return False
     }
 
     WinGetPos, startX, startY, startWidth, startHeight, ahk_id %hWnd%
+    ; Reject unusable starting dimensions before deriving omitted destination dimensions.
     if (startWidth <= 0 || startHeight <= 0) {
         ; Record unusable current bounds because a timer cannot interpolate from a zero-sized rectangle.
+        ; Trace the invalid-start rejection before returning without creating animation state.
         if (k_debugTraceTaskbarExplorerMoveEnabled)
             _DebugTrace_AppendTaskbarExplorerMove("registration rejected hWnd=" . hWnd . " reason=invalid_start_bounds")
         return False
     }
 
     ; Default omitted dimensions to the current size so callers can animate position only.
+    ; Default an omitted width from the measured window before validating destination dimensions.
     if (targetWidth == "")
         targetWidth := startWidth
+    ; Default an omitted height from the measured window before validating destination dimensions.
     if (targetHeight == "")
         targetHeight := startHeight
+    ; Reject nonpositive destination dimensions before preparing interpolation or replacing an existing move.
     if (targetWidth <= 0 || targetHeight <= 0) {
         ; Record unusable destination bounds because WinMove requires a positive target rectangle.
+        ; Trace the invalid destination before returning without replacing the existing animation.
         if (k_debugTraceTaskbarExplorerMoveEnabled)
             _DebugTrace_AppendTaskbarExplorerMove("registration rejected hWnd=" . hWnd . " reason=invalid_target_bounds")
         return False
     }
 
     ; Preserve a caller-requested linear mode; use smoothstep for every other request.
+    ; Normalize all non-linear requests to smoothstep before recording the animation configuration.
     if (easingMode != "linear")
         easingMode := "smoothstep"
 
@@ -20393,6 +21054,7 @@ MoveWindow(hWnd, targetX, targetY, targetWidth := "", targetHeight := "", durati
     ; Retain the established 15 ms timer cadence unless a caller requests a shorter or longer animation frame interval.
     frameIntervalMs := Max(1, Round(frameIntervalMs))
     ; Keep uncapped elapsed-time movement by default; a supplied limit prevents a delayed timer from creating a large visible jump.
+    ; Normalize a supplied frame limit before any callback uses it; leave uncapped movement unchanged.
     if (maxFrameDeltaPx != "")
         maxFrameDeltaPx := Max(1, Round(maxFrameDeltaPx))
     ; Round the target height once so every frame converges on an exact WinMove value.
@@ -20407,8 +21069,10 @@ MoveWindow(hWnd, targetX, targetY, targetWidth := "", targetHeight := "", durati
     ; Replace any in-flight move for this HWND so competing timers cannot race its position.
     animations := _GetWindowMoveAnimations()
     previousAnimation := animations[hWnd]
+    ; Cancel the previous move for this window before either immediate completion or replacement registration.
     if IsObject(previousAnimation) {
         previousTimerCallback := previousAnimation.timerCallback
+        ; Delete the old timer only when it exists, before clearing its callback and registry entry.
         if IsObject(previousTimerCallback)
             SetTimer, % previousTimerCallback, Delete
         previousAnimation.timerCallback := ""
@@ -20416,11 +21080,14 @@ MoveWindow(hWnd, targetX, targetY, targetWidth := "", targetHeight := "", durati
     }
 
     ; Finish immediately when already at the target while preserving completion-callback behavior.
+    ; Complete an already-positioned window immediately after replacing old work, without creating a timer.
     if (startX == targetX && startY == targetY && startWidth == targetWidth && startHeight == targetHeight) {
         WinMove, ahk_id %hWnd%, , %targetX%, %targetY%, %targetWidth%, %targetHeight%
+        ; Preserve completion notification for an immediate move before returning its success result.
         if IsObject(completionCallback)
             completionCallback.Call()
         ; Record immediate completion so no timer frame is expected for an already-positioned window.
+        ; Trace immediate completion after applying the destination and notifying the caller.
         if (k_debugTraceTaskbarExplorerMoveEnabled)
             _DebugTrace_AppendTaskbarExplorerMove("registration completed hWnd=" . hWnd . " mode=already_at_target")
         return True
@@ -20454,6 +21121,7 @@ MoveWindow(hWnd, targetX, targetY, targetWidth := "", targetHeight := "", durati
     ; Use the caller's requested frame cadence while the default retains the prior 15 ms timer interval.
     SetTimer, % timerCallback, %frameIntervalMs%
     ; Record timer registration with all cadence inputs needed to explain the following frame sequence.
+    ; Trace registration only after the new animation and its timer are installed.
     if (k_debugTraceTaskbarExplorerMoveEnabled)
         _DebugTrace_AppendTaskbarExplorerMove("timer registered requestId=" . nextRequestId . " hWnd=" . hWnd
             . " durationMs=" . durationMs . " frameIntervalMs=" . frameIntervalMs . " maxFrameDeltaPx=" . maxFrameDeltaPx)
@@ -21061,17 +21729,21 @@ DesktopIcons(FadeIn := True, fadeInDurationMs := "")
     global desktopIconsHiddenByScript
     global k_debugTraceDesktopIconFadeEnabled
 
+    ; Process a reveal request before entering the separate capture-and-hide path.
     if (FadeIn)
     {
         SetTimer, _WatchDesktopIconAdditions, Off
         desktopIconFadeItemCount := -1
+        ; Return an already-visible desktop before allocating a reveal overlay or refreshing its bitmap.
         if (!desktopIconsHiddenByScript)
             return true
 
         ; A fresh capture avoids showing windows left in the old fade-out image.
         _HideDesktopIconFadeOverlay()
+        ; Use an explicitly immediate reveal before preparing the animated reveal path.
         if (fadeInDurationMs != "" && fadeInDurationMs = 0) {
             ; Instant reveal performs no desktop capture or overlay animation.
+            ; Require successful live-icon reveal and refresh before marking immediate restoration complete.
             if (!_SetDesktopIconsVisible(desktopIconFadeListViewHwnd, true) || !_RefreshDesktopIcons(desktopIconFadeListViewHwnd)) {
                 _ResetDesktopIconFade()
                 return false
@@ -21081,6 +21753,7 @@ DesktopIcons(FadeIn := True, fadeInDurationMs := "")
         }
 
         ; Flush the still-hidden icons and old overlay before capturing the icon-free desktop.
+        ; Require a current desktop image before measuring and capturing the animated reveal background.
         if (!_RefreshDesktopIcons(desktopIconFadeListViewHwnd))
         {
             _ResetDesktopIconFade()
@@ -21091,12 +21764,14 @@ DesktopIcons(FadeIn := True, fadeInDurationMs := "")
         SysGet, desktopIconFadeTop, 77
         SysGet, desktopIconFadeWidth, 78
         SysGet, desktopIconFadeHeight, 79
+        ; Reject invalid virtual-desktop dimensions before allocating the reveal bitmap.
         if (desktopIconFadeWidth <= 0 || desktopIconFadeHeight <= 0)
         {
             _ResetDesktopIconFade()
             return false
         }
 
+        ; Stop failed background capture before showing a reveal overlay that has no valid pixels.
         if (!_CaptureDesktopIconFadeBitmap(desktopIconFadeLeft, desktopIconFadeTop, desktopIconFadeWidth, desktopIconFadeHeight))
         {
             _ResetDesktopIconFade()
@@ -21104,16 +21779,19 @@ DesktopIcons(FadeIn := True, fadeInDurationMs := "")
         }
 
         ; Present the opaque icon-free cover before making the live icons visible underneath.
+        ; Require the reveal overlay and composition flush before changing the live icon visibility underneath it.
         if (!_ShowDesktopIconFadeOverlay(True) || DllCall("dwmapi\DwmFlush", "Int") != 0)
         {
             _ResetDesktopIconFade()
             return false
         }
+        ; Require the live icons to be visible and refreshed before fading away their covering overlay.
         if (!_SetDesktopIconsVisible(desktopIconFadeListViewHwnd, true) || !_RefreshDesktopIcons(desktopIconFadeListViewHwnd))
         {
             _ResetDesktopIconFade()
             return false
         }
+        ; Reset failed reveal fading before hiding the overlay or reporting restored visibility.
         if (!_FadeDesktopIconLayer(255, 0))
         {
             _ResetDesktopIconFade()
@@ -21129,23 +21807,28 @@ DesktopIcons(FadeIn := True, fadeInDurationMs := "")
     SetTimer, _WatchDesktopIconAdditions, Off
     desktopIconFadeItemCount := -1
     Critical, On
+    ; Start optional hide-path timing before looking up the icon list or allocating capture resources.
     if (k_debugTraceDesktopIconFadeEnabled) {
         desktopIconFadeSetupStartTick          := A_TickCount
         desktopIconFadePrewarmReady            := desktopIconFadeBitmap && desktopIconFadeHwnd && desktopIconFadeMemoryDc
         desktopIconFadeStageStartTick          := A_TickCount
     }
     desktopIconFadeListViewHwnd            := _FindDesktopIconListView()
+    ; Finish optional icon-list lookup timing immediately after that lookup returns.
     if (k_debugTraceDesktopIconFadeEnabled)
         desktopIconFadeListViewLookupElapsedMs := A_TickCount - desktopIconFadeStageStartTick
+    ; Reject a missing desktop icon control before attempting to capture and hide it.
     if (!desktopIconFadeListViewHwnd)
     {
         Critical, Off
         return false
     }
 
+    ; Start optional overlay-hide timing before removing any prior fade layer.
     if (k_debugTraceDesktopIconFadeEnabled)
         desktopIconFadeStageStartTick       := A_TickCount
     _HideDesktopIconFadeOverlay()
+    ; Finish overlay-hide timing before measuring the virtual desktop geometry.
     if (k_debugTraceDesktopIconFadeEnabled) {
         desktopIconFadeHideOverlayElapsedMs := A_TickCount - desktopIconFadeStageStartTick
         desktopIconFadeStageStartTick       := A_TickCount
@@ -21156,20 +21839,25 @@ DesktopIcons(FadeIn := True, fadeInDurationMs := "")
     SysGet, desktopIconFadeWidth, 78
     SysGet, desktopIconFadeHeight, 79
 
+    ; Record geometry-query timing after the virtual bounds are read and before validating them.
     if (k_debugTraceDesktopIconFadeEnabled)
         desktopIconFadeGeometryElapsedMs    := A_TickCount - desktopIconFadeStageStartTick
 
+    ; Reject invalid hide-path dimensions before capturing a full-desktop bitmap.
     if (desktopIconFadeWidth <= 0 || desktopIconFadeHeight <= 0)
     {
         Critical, Off
         return false
     }
 
+    ; Start optional capture timing immediately before requesting the hide-path bitmap.
     if (k_debugTraceDesktopIconFadeEnabled)
         desktopIconFadeStageStartTick   := A_TickCount
     desktopIconFadeBitmap           := _CaptureDesktopIconFadeBitmap(desktopIconFadeLeft, desktopIconFadeTop, desktopIconFadeWidth, desktopIconFadeHeight)
+    ; Record capture timing after the bitmap attempt and before deciding whether to keep its resources.
     if (k_debugTraceDesktopIconFadeEnabled)
         desktopIconFadeCaptureElapsedMs := A_TickCount - desktopIconFadeStageStartTick
+    ; Release a failed bitmap capture before trying to show an overlay or hide live icons.
     if (!desktopIconFadeBitmap)
     {
         Critical, Off
@@ -21177,8 +21865,10 @@ DesktopIcons(FadeIn := True, fadeInDurationMs := "")
         return false
     }
 
+    ; Start optional overlay-show timing before making the captured desktop image visible.
     if (k_debugTraceDesktopIconFadeEnabled)
         desktopIconFadeStageStartTick := A_TickCount
+    ; Reject a failed overlay before hiding the real desktop icons underneath it.
     if (!_ShowDesktopIconFadeOverlay())
     {
         Critical, Off
@@ -21186,34 +21876,42 @@ DesktopIcons(FadeIn := True, fadeInDurationMs := "")
         return false
     }
 
+    ; Record overlay-show timing after the layer is visible and before hiding the live icons.
     if (k_debugTraceDesktopIconFadeEnabled)
         desktopIconFadeShowOverlayElapsedMs := A_TickCount - desktopIconFadeStageStartTick
     desktopIconFadeItemCount            := _GetDesktopIconItemCount(desktopIconFadeListViewHwnd)
+    ; Start optional live-icon-hide timing immediately before changing their native visibility.
     if (k_debugTraceDesktopIconFadeEnabled)
         desktopIconFadeStageStartTick       := A_TickCount
+    ; Reset the operation if live-icon hiding fails, before claiming script ownership of hidden icons.
     if (!_SetDesktopIconsVisible(desktopIconFadeListViewHwnd, false))
     {
         Critical, Off
         _ResetDesktopIconFade()
         return false
     }
+    ; Record live-icon-hide timing after the native visibility update succeeds.
     if (k_debugTraceDesktopIconFadeEnabled)
         desktopIconFadeHideLiveIconsElapsedMs := A_TickCount - desktopIconFadeStageStartTick
 
     desktopIconsHiddenByScript := true
     Critical, Off
 
+    ; Start optional layer-fade timing after releasing the hide-path critical section.
     if (k_debugTraceDesktopIconFadeEnabled)
         desktopIconFadeLayerStartTick := A_TickCount
     desktopIconFadeLayerResult    := _FadeDesktopIconLayer(255, 0)
+    ; Record fade/setup durations after the covering layer's fade attempt completes.
     if (k_debugTraceDesktopIconFadeEnabled) {
         desktopIconFadeLayerElapsedMs := A_TickCount - desktopIconFadeLayerStartTick
         desktopIconFadeSetupElapsedMs := desktopIconFadeLayerStartTick - desktopIconFadeSetupStartTick
     }
 
+    ; Emit optional hide-path timing after all measured setup and fade stages have finished.
     if (k_debugTraceDesktopIconFadeEnabled)
         _DebugTrace_AppendDesktopIconFade("fade_out: prewarmReady=" . (desktopIconFadePrewarmReady ? 1 : 0) . "; listViewLookupMs=" . desktopIconFadeListViewLookupElapsedMs . "; hideOverlayMs=" . desktopIconFadeHideOverlayElapsedMs . "; geometryMs=" . desktopIconFadeGeometryElapsedMs . "; captureMs=" . desktopIconFadeCaptureElapsedMs . "; showOverlayMs=" . desktopIconFadeShowOverlayElapsedMs . "; hideLiveIconsMs=" . desktopIconFadeHideLiveIconsElapsedMs . "; winSetMs=" . desktopIconFadeWinSetElapsedMs . "; setupMs=" . desktopIconFadeSetupElapsedMs . "; fadeMs=" . desktopIconFadeLayerElapsedMs)
 
+    ; Reset a failed fade before discarding the overlay and enabling the hidden-icon addition watcher.
     if (!desktopIconFadeLayerResult)
     {
         _ResetDesktopIconFade()
@@ -21263,7 +21961,9 @@ Clip(Text := "", Reselect := "", Restore := "", modifiersToSync := "Shift Alt Ct
     global k_debugTraceCtrlDPasteEnabled
     static BackUpClip := "", Stored := False, LastClip := "", Restored := ""
 
+    ; Handle explicit restoration before the normal copy/paste transaction paths can replace clipboard state.
     if (Restore) {
+        ; Restore the backup only if the clipboard still matches this helper's last value, preserving later external changes.
         if (Clipboard == LastClip)
             Clipboard := BackUpClip
         BackUpClip := "", LastClip := "", Stored := ""
@@ -21273,9 +21973,11 @@ Clip(Text := "", Reselect := "", Restore := "", modifiersToSync := "Shift Alt Ct
         clipResult := ""
         isReadCall := (Text = "")
 
+        ; Reject a changed foreground before saving or modifying the clipboard for a new transaction.
         if (expectedWindowId && !IsForegroundWindow(expectedWindowId))
             return ""
 
+        ; Save the original clipboard only at the first transaction, preserving that backup across chained operations.
         if !Stored {
             Stored := True
             ; ClipboardAll must be on its own line in v1
@@ -21285,6 +21987,7 @@ Clip(Text := "", Reselect := "", Restore := "", modifiersToSync := "Shift Alt Ct
             SetTimer, ClipRestore, Off
         }
 
+        ; Choose the copy/read path before the separate supplied-text paste path.
         if (isReadCall) {
             ; Clear only before reads so ClipWait measures the fresh managed
             ; copy result. Write calls can replace the clipboard directly
@@ -21295,15 +21998,18 @@ Clip(Text := "", Reselect := "", Restore := "", modifiersToSync := "Shift Alt Ct
 
             ; A copy chord after a focus change would read from an unrelated
             ; application, so restore the saved clipboard and stop instead.
+            ; Recheck the intended foreground after clearing the clipboard and before sending the copy chord.
             if (expectedWindowId && !IsForegroundWindow(expectedWindowId)) {
                 Clip("", "", "RESTORE")
                 return ""
             }
 
+            ; Restore and stop a failed managed copy before waiting for copied content.
             if !ManagedCtrlChord("c", 6, False, modifiersToSync, expectedWindowId) {
                 Clip("", "", "RESTORE")
                 return ""
             }
+            ; Use the longer copy wait after a slow clipboard clear, before reading the resulting selection.
             if (clearMs > 50) {
                 ClipWait, 0.6, 1
             } else {
@@ -21311,7 +22017,9 @@ Clip(Text := "", Reselect := "", Restore := "", modifiersToSync := "Shift Alt Ct
             }
         } else {
             LastClip := Text
+            ; Require the supplied text to be installed before waiting or sending any paste chord.
             if !_TrySetClipboardText(Text) {
+                ; Trace a failed clipboard write before restoring state and returning without pasting.
                 if (clipTraceCtrlDPasteActive && k_debugTraceCtrlDPasteEnabled) {
                     traceForegroundHwnd := DllCall("user32\GetForegroundWindow", "Ptr")
                     traceMessage := "Ctrl+D: clipboard write failed; no Ctrl+V was sent"
@@ -21326,7 +22034,9 @@ Clip(Text := "", Reselect := "", Restore := "", modifiersToSync := "Shift Alt Ct
 
             ; Clipboard writes can take long enough for the user to change
             ; windows. Never send Ctrl+V to that newly foreground target.
+            ; Recheck foreground after clipboard preparation before a paste can reach another window.
             if (expectedWindowId && !IsForegroundWindow(expectedWindowId)) {
+                ; Trace the foreground rejection before restoring the clipboard without sending Ctrl+V.
                 if (clipTraceCtrlDPasteActive && k_debugTraceCtrlDPasteEnabled) {
                     traceForegroundHwnd := DllCall("user32\GetForegroundWindow", "Ptr")
                     traceMessage := "Ctrl+D: focus changed before Ctrl+V; no Ctrl+V was sent"
@@ -21338,12 +22048,14 @@ Clip(Text := "", Reselect := "", Restore := "", modifiersToSync := "Shift Alt Ct
                 return ""
             }
 
+            ; Choose the requested explicit-Ctrl paste variant before the ordinary managed-chord alternative.
             if (clipPreferExplicitCtrlV)
                 ; Some modern editors misread {Blind}v and occasionally type
                 ; a literal v, so use an explicit managed Ctrl+V chord.
                 didPaste := ManagedCtrlChord("v", 6, True, modifiersToSync, expectedWindowId)
             else
                 didPaste := ManagedCtrlChord("v", 6, False, modifiersToSync, expectedWindowId)
+            ; Trace the managed paste result after sending, before deciding whether failure requires restoration.
             if (clipTraceCtrlDPasteActive && k_debugTraceCtrlDPasteEnabled) {
                 traceForegroundHwnd := DllCall("user32\GetForegroundWindow", "Ptr")
                 traceMessage := "Ctrl+D: ManagedCtrlChord(" . (clipPreferExplicitCtrlV ? "explicit Ctrl+V" : "Ctrl+V") . ")"
@@ -21352,6 +22064,7 @@ Clip(Text := "", Reselect := "", Restore := "", modifiersToSync := "Shift Alt Ct
                 traceMessage .= "; foregroundHwnd=" . traceForegroundHwnd
                 _DebugTrace_AppendCtrlDPaste(traceMessage)
             }
+            ; Restore and stop a failed paste before scheduling delayed clipboard restoration or reselection.
             if !didPaste {
                 Clip("", "", "RESTORE")
                 return ""
@@ -21362,13 +22075,16 @@ Clip(Text := "", Reselect := "", Restore := "", modifiersToSync := "Shift Alt Ct
         ; schedule a one-shot restore in ~700ms
         SetTimer, ClipRestore, -700
 
+        ; Return copied text only for read calls, after scheduling the shared restoration timer.
         if (isReadCall) {
             ; return the copied text, normalizing CR only when present
             clipResult := Clipboard
+            ; Remove carriage returns from copied text before storing the value used by the restoration ownership check.
             if InStr(clipResult, "`r")
                 clipResult := StrReplace(clipResult, "`r")
             LastClip := clipResult
         } else {
+            ; Reselect pasted text only when requested and within the existing length rule, after paste completion.
             if ((Reselect = True) || (Reselect && (StrLen(Text) < 3000))) {
                 Text := StrReplace(Text, "`r")
                 SendInput, % "{Shift Down}{Left " StrLen(Text) "}{Shift Up}"
@@ -21873,18 +22589,23 @@ _FindVisibleEdgeTouchingWindowsCore(refHwndID, displayNumber := 0, edgeTouchTole
 
     scanResult := { debugText: "", matches: [] }
 
+    ; Reject a missing reference window before resolving its monitor or geometry.
     if (!refHwndID)
         return scanResult
 
+    ; Resolve the reference monitor only when the caller did not supply one.
     if (!displayNumber)
         displayNumber := GetWindowDisplayNumber(refHwndID)
 
+    ; Stop if monitor lookup failed before evaluating candidate membership.
     if (displayNumber < 1)
         return scanResult
 
     ; Default to the live reference window rect, but allow the caller to pin the
     ; comparison rect to the original release geometry for multi-edge fits.
+    ; Read reference bounds only when the caller did not supply a complete rectangle.
     if (refX = "" || refY = "" || refW = "" || refH = "") {
+        ; Stop if reference geometry cannot be read because candidate comparisons need its edges.
         if !WinGetPosEx(refHwndID, refX, refY, refW, refH)
             return scanResult
     }
@@ -21902,6 +22623,7 @@ _FindVisibleEdgeTouchingWindowsCore(refHwndID, displayNumber := 0, edgeTouchTole
     {
         listedHwndID := winList%A_Index%
 
+        ; Exclude the reference window before evaluating possible partner windows.
         if (listedHwndID == refHwndID)
             continue
 
@@ -21915,6 +22637,7 @@ _FindVisibleEdgeTouchingWindowsCore(refHwndID, displayNumber := 0, edgeTouchTole
         visiblePercent    := "-"
         visiblePercentBoundType := ""
         WinGetTitle, candidateTitle, ahk_id %listedHwndID%
+        ; Give untitled candidates a readable label before building diagnostic text.
         if (candidateTitle = "")
             candidateTitle := "<untitled window>"
 
@@ -21923,33 +22646,42 @@ _FindVisibleEdgeTouchingWindowsCore(refHwndID, displayNumber := 0, edgeTouchTole
 
         ; Keep the cheap exclusion checks first so obviously bad candidates do
         ; not reach the heavier geometry and visibility probes.
+        ; Reject non-Alt-Tab windows before the remaining partner eligibility checks.
         if !IsAltTabWindow(listedHwndID)
             rejectReason := "not-alt-tab"
 
+        ; Exclude always-on-top windows only while the candidate is otherwise eligible.
         if (rejectReason = "" && IsAlwaysOnTop(listedHwndID))
             rejectReason := "always-on-top"
 
         WinGet, mmState, MinMax, ahk_id %listedHwndID%
+        ; Reject minimized candidates before reading geometry intended for visible partners.
         if (rejectReason = "" && mmState <= -1)
             rejectReason := "minimized"
 
+        ; Check monitor membership only for eligible candidates in a multi-monitor setup.
         if (rejectReason = "" && monitorCount > 1) {
             sameMonitor := IsWindowOnDisplayNumber(listedHwndID, displayNumber)
+            ; Reject a candidate assigned to another monitor before comparing its edges.
             if (!sameMonitor)
                 rejectReason := "wrong-monitor"
         }
 
+        ; Require candidate bounds after the inexpensive eligibility filters pass.
         if (rejectReason = "" && !WinGetPosEx(listedHwndID, candidateX, candidateY, candidateW, candidateH))
             rejectReason := "no-rect"
 
+        ; Count monitor-edge contacts only for a candidate that still qualifies.
         if (rejectReason = "") {
             ; Require the candidate to feel anchored to the monitor rather than
             ; being an arbitrary floating window in the middle of the desktop.
             edgeTouchCount := _GetWindowMonitorEdgeTouchCount(listedHwndID, displayNumber)
+            ; Reject insufficient docking before calculating the requested adjacency.
             if (edgeTouchCount < minEdgesTouched)
                 rejectReason := "edges=" edgeTouchCount
         }
 
+        ; Calculate overlap and edge gaps only after the candidate passes docking checks.
         if (rejectReason = "") {
             candidateRightEdge  := candidateX + candidateW
             candidateBottomEdge := candidateY + candidateH
@@ -21959,72 +22691,92 @@ _FindVisibleEdgeTouchingWindowsCore(refHwndID, displayNumber := 0, edgeTouchTole
             ; candidateTargetEdge narrows the generic overlap check into the
             ; exact relationship needed for that resize direction. This core
             ; only accepts or rejects candidates; callers perform any ranking.
+            ; For a requested top edge, test the candidate below the reference window.
             if (candidateTargetEdge = "top") {
                 ; Top-fit candidates must share enough left-to-right span with
                 ; the dragged window to count as the window on its bottom side
                 ; rather than an unrelated window off to the left or right.
                 ; reject:hov in the debug output means this horizontal-overlap
                 ; check failed.
+                ; Require horizontal overlap before testing the vertical edge gap.
                 if (horizontalOverlap < minHorizontalOverlap)
                     rejectReason := "hov"
                 else {
                     edgeGap := candidateY - refBottomEdge
+                    ; Reject excessive separation or overlap after confirming horizontal alignment.
                     if (edgeGap < -edgeTouchTolerance || edgeGap > edgeGapTolerance)
                         rejectReason := "gap=" edgeGap
                 }
             }
+            ; For a requested bottom edge, test the candidate above the reference window.
             else if (candidateTargetEdge = "bottom") {
+                ; Require horizontal overlap before comparing the two vertical edges.
                 if (horizontalOverlap < minHorizontalOverlap)
                     rejectReason := "hov"
                 else {
                     edgeGap := refY - candidateBottomEdge
+                    ; Reject a vertical gap outside tolerance after confirming horizontal alignment.
                     if (edgeGap < -edgeTouchTolerance || edgeGap > edgeGapTolerance)
                         rejectReason := "gap=" edgeGap
                 }
             }
+            ; For a requested left edge, test the candidate to the right of the reference window.
             else if (candidateTargetEdge = "left") {
+                ; Require vertical overlap before testing the horizontal edge gap.
                 if (verticalOverlap < minVerticalOverlap)
                     rejectReason := "vov"
                 else {
                     edgeGap := candidateX - refRightEdge
+                    ; Reject a horizontal gap outside tolerance after confirming vertical alignment.
                     if (edgeGap < -edgeTouchTolerance || edgeGap > edgeGapTolerance)
                         rejectReason := "gap=" edgeGap
                 }
             }
+            ; For a requested right edge, test the candidate to the left of the reference window.
             else if (candidateTargetEdge = "right") {
+                ; Require vertical overlap before comparing the two horizontal edges.
                 if (verticalOverlap < minVerticalOverlap)
                     rejectReason := "vov"
                 else {
                     edgeGap := refX - candidateRightEdge
+                    ; Reject excessive separation or overlap after confirming vertical alignment.
                     if (edgeGap < -edgeTouchTolerance || edgeGap > edgeGapTolerance)
                         rejectReason := "gap=" edgeGap
                 }
             }
+            ; Without a requested edge, reject candidates lacking enough overlap on either axis.
             else if (horizontalOverlap < minHorizontalOverlap && verticalOverlap < minVerticalOverlap)
                 rejectReason := "overlap"
         }
 
+        ; Run the visibility probe only after the cheaper geometry checks pass.
         if (rejectReason = "") {
             ; Even if the candidate is valid geometrically, reject it unless a
             ; meaningful sampled percentage of it is still visible on screen.
             hasExposedArea := _HasVisibleExposedAreaWindow(listedHwndID, candidateX, candidateY, candidateW, candidateH, requiredVisiblePercent, visibilityGridSize, visiblePercent, visiblePercentBoundType)
+            ; Reject a candidate whose exposed area fails the visibility requirement.
             if !hasExposedArea
                 rejectReason := "visible" ((visiblePercentBoundType = "max") ? "<=" : "=") Round(visiblePercent, 1) "%"
         }
 
+        ; Collect bounded diagnostics after all candidate checks have supplied their results.
         if (collectDebugTrace && debugLineCount < debugMaxLines) {
             ; Keep a short trace of the first few candidates so it is easy to
             ; see which filter stage disqualified each window while debugging.
             debugLineCount++
+            ; Label a surviving candidate as a match before formatting its diagnostic row.
             if (rejectReason = "")
                 candidateStatus := "MATCH"
                 else
                 candidateStatus := "reject:" rejectReason
 
+            ; Preserve the unavailable marker when visibility was not measured.
             if (visiblePercent = "-")
                 displayVisiblePercent := visiblePercent
+            ; Label a lower visibility bound before falling back to other measurement forms.
             else if (visiblePercentBoundType = "min")
                 displayVisiblePercent := ">=" Round(visiblePercent, 1) "%"
+            ; Label an upper visibility bound before formatting an exact percentage.
             else if (visiblePercentBoundType = "max")
                 displayVisiblePercent := "<=" Round(visiblePercent, 1) "%"
             else
@@ -22032,6 +22784,7 @@ _FindVisibleEdgeTouchingWindowsCore(refHwndID, displayNumber := 0, edgeTouchTole
             scanResult.debugText .= debugLineCount ". " candidateTitle " | edges=" edgeTouchCount " | hov=" horizontalOverlap " | vov=" verticalOverlap " | gap=" edgeGap " | visible=" displayVisiblePercent " | " candidateStatus "`n"
         }
 
+        ; Skip rejected candidates before publishing the surviving window handle.
         if (rejectReason != "")
             continue
 
@@ -22050,15 +22803,19 @@ _FindBestVisibleEdgeTouchingWindow(refHwndID, displayNumber := 0, edgeTouchToler
     global lastDockPartnerSearchDebug
 
     scanResult := _FindVisibleEdgeTouchingWindowsCore(refHwndID, displayNumber, edgeTouchTolerance, minEdgesTouched, minHorizontalOverlap, minVerticalOverlap, candidateTargetEdge, edgeGapTolerance, refX, refY, refW, refH, collectDebugTrace, requiredVisiblePercent, visibilityGridSize)
+    ; Publish detailed scan text only when diagnostics were requested.
     if (collectDebugTrace)
         lastDockPartnerSearchDebug := scanResult.debugText
     else
         lastDockPartnerSearchDebug := ""
 
+    ; Stop when the filtered scan found no candidates before preparing ranking data.
     if (!scanResult.matches.MaxIndex())
         return 0
 
+    ; Read the reference rectangle only when the caller omitted some bounds.
     if (refX = "" || refY = "" || refW = "" || refH = "") {
+        ; Stop if reference bounds are unavailable because ranking needs its edges.
         if !WinGetPosEx(refHwndID, refX, refY, refW, refH)
             return 0
     }
@@ -22077,11 +22834,13 @@ _FindBestVisibleEdgeTouchingWindow(refHwndID, displayNumber := 0, edgeTouchToler
     {
         zOrderHwndID := winList%A_Index%
         zOrderIndexByHwnd[zOrderHwndID] := A_Index
+        ; Record the reference window's stacking order while building candidate lookup data.
         if (zOrderHwndID = refHwndID)
             refZOrderIndex := A_Index
     }
 
     for _, candidateHwndID in scanResult.matches {
+        ; Skip candidates whose bounds disappeared before calculating their ranking scores.
         if !WinGetPosEx(candidateHwndID, candidateX, candidateY, candidateW, candidateH)
             continue
 
@@ -22090,18 +22849,22 @@ _FindBestVisibleEdgeTouchingWindow(refHwndID, displayNumber := 0, edgeTouchToler
         horizontalOverlap   := Min(refRightEdge, candidateRightEdge) - Max(refX, candidateX)
         verticalOverlap     := Min(refBottomEdge, candidateBottomEdge) - Max(refY, candidateY)
 
+        ; Score a candidate's top edge using vertical gap and horizontal overlap.
         if (candidateTargetEdge = "top") {
             edgeGap      := candidateY - refBottomEdge
             overlapScore := horizontalOverlap
         }
+        ; Score a candidate's bottom edge after ruling out the top-edge request.
         else if (candidateTargetEdge = "bottom") {
             edgeGap      := refY - candidateBottomEdge
             overlapScore := horizontalOverlap
         }
+        ; Score a candidate's left edge using horizontal gap and vertical overlap.
         else if (candidateTargetEdge = "left") {
             edgeGap      := candidateX - refRightEdge
             overlapScore := verticalOverlap
         }
+        ; Score a candidate's right edge before using the unrestricted scoring fallback.
         else if (candidateTargetEdge = "right") {
             edgeGap      := refX - candidateRightEdge
             overlapScore := verticalOverlap
@@ -22114,9 +22877,11 @@ _FindBestVisibleEdgeTouchingWindow(refHwndID, displayNumber := 0, edgeTouchToler
         absGap := Abs(edgeGap)
         candidateZOrderIndex := zOrderIndexByHwnd.HasKey(candidateHwndID) ? zOrderIndexByHwnd[candidateHwndID] : 0
         candidateLowerZDistance := ""
+        ; Measure distance below the reference only when both stacking-order entries support it.
         if (refZOrderIndex && candidateZOrderIndex > refZOrderIndex)
             candidateLowerZDistance := candidateZOrderIndex - refZOrderIndex
 
+        ; Prefer a lower-stack partner, then its stacking distance, edge gap, and overlap.
         if (   !bestHwndID
             || (candidateLowerZDistance != "" && bestLowerZDistance = "")
             || (candidateLowerZDistance != "" && bestLowerZDistance != "" && candidateLowerZDistance < bestLowerZDistance)
@@ -22180,15 +22945,19 @@ _FindFirstDockedWindowBelowInZOrder(refHwndID, displayNumber := 0, minEdgesTouch
     monitorCount := GetMonitorCount()
     DetectHiddenWindows, Off
 
+    ; Reject a missing reference window before querying monitor and geometry information.
     if (!refHwndID)
         return 0
 
+    ; Resolve the monitor only when the caller did not provide one.
     if (!displayNumber)
         displayNumber := GetWindowDisplayNumber(refHwndID)
 
+    ; Stop on unresolved monitor membership before scanning other windows.
     if (displayNumber < 1)
         return 0
 
+    ; Require reference bounds before calculating candidate overlap.
     if !WinGetPosEx(refHwndID, refX, refY, refW, refH)
         return 0
 
@@ -22205,7 +22974,9 @@ _FindFirstDockedWindowBelowInZOrder(refHwndID, displayNumber := 0, minEdgesTouch
     {
         listedHwndID := winList%A_Index%
 
+        ; Skip windows until the reference is reached so only lower windows are considered.
         if (!firstFound) {
+            ; Mark the reference window when encountered before continuing to the window below it.
             if (listedHwndID == refHwndID)
                 firstFound := true
             continue
@@ -22217,48 +22988,61 @@ _FindFirstDockedWindowBelowInZOrder(refHwndID, displayNumber := 0, minEdgesTouch
         sameMonitor    := True
         verticalOverlap := "-"
         WinGetTitle, candidateTitle, ahk_id %listedHwndID%
+        ; Supply a readable label for untitled candidates before assembling diagnostics.
         if (candidateTitle = "")
             candidateTitle := "<untitled window>"
 
         candidateTitle := StrReplace(candidateTitle, "`r", " ")
         candidateTitle := StrReplace(candidateTitle, "`n", " ")
 
+        ; Reject non-Alt-Tab windows before the remaining docking checks.
         if !IsAltTabWindow(listedHwndID)
             rejectReason := "not-alt-tab"
 
+        ; Exclude always-on-top windows while the candidate remains eligible.
         if (rejectReason = "" && IsAlwaysOnTop(listedHwndID))
             rejectReason := "always-on-top"
 
         WinGet, mmState, MinMax, ahk_id %listedHwndID%
+        ; Exclude minimized windows before comparing visible window geometry.
         if (rejectReason = "" && mmState <= -1)
             rejectReason := "minimized"
 
+        ; Check monitor membership only when multiple monitors make it necessary.
         if (rejectReason = "" && monitorCount > 1) {
             sameMonitor := IsWindowOnDisplayNumber(listedHwndID, displayNumber)
+            ; Reject another monitor's window before calculating overlap with the reference.
             if (!sameMonitor)
                 rejectReason := "wrong-monitor"
         }
 
+        ; Require candidate bounds after the inexpensive eligibility checks pass.
         if (rejectReason = "" && !WinGetPosEx(listedHwndID, candidateX, candidateY, candidateW, candidateH))
             rejectReason := "no-rect"
 
+        ; Calculate overlap only for candidates whose geometry and eligibility are valid.
         if (rejectReason = "") {
             candidateRightEdge := candidateX + candidateW
             candidateBottomEdge := candidateY + candidateH
             horizontalOverlap := Min(refRightEdge, candidateRightEdge) - Max(refX, candidateX)
             verticalOverlap := Min(refBottomEdge, candidateBottomEdge) - Max(refY, candidateY)
+            ; Reject candidates separated on both axes before counting monitor-edge contacts.
             if (horizontalOverlap <= 0 && verticalOverlap <= 0)
                 rejectReason := "overlap"
         }
 
+        ; Check docking only after the candidate passes the overlap filter.
         if (rejectReason = "") {
             edgeTouchCount := _GetWindowMonitorEdgeTouchCount(listedHwndID, displayNumber)
+            ; Reject insufficient monitor-edge contacts before selecting the first partner.
             if (edgeTouchCount < minEdgesTouched)
                 rejectReason := "edges=" edgeTouchCount
         }
 
+        ; Collect bounded diagnostic rows after the candidate checks have completed.
         if (collectDebugTrace && debugLineCount < debugMaxLines) {
             debugLineCount++
+            ; Label the surviving candidate as a match before formatting its diagnostic row.
             if (rejectReason = "")
                 candidateStatus := "MATCH"
             else
@@ -22267,6 +23051,7 @@ _FindFirstDockedWindowBelowInZOrder(refHwndID, displayNumber := 0, minEdgesTouch
             debugText .= debugLineCount ". " candidateTitle " | edges=" edgeTouchCount " | hov=" horizontalOverlap " | vov=" verticalOverlap " | " candidateStatus "`n"
         }
 
+        ; Continue past rejected candidates before returning the first qualifying lower window.
         if (rejectReason != "")
             continue
 
@@ -22559,17 +23344,21 @@ return
 ; ```
 FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance := 100, edgeTouchTolerance := 50, collectDebugTrace := false) {
     global lastDockPartnerSearchDebug
+    ; Reject a missing moved window before resolving its monitor or geometry.
     if (!movedHwndID)
         return false
 
+    ; Use the mouse monitor only when the caller did not supply a display number.
     if (!displayNumber)
         displayNumber := GetMouseDisplayNumber()
 
     ; Use the monitor work area so "touching the edge" means touching the usable
     ; desktop edge rather than the monitor's raw pixel bounds.
+    ; Require work-area bounds before calculating any docking or fitting coordinates.
     if !GetMonitorRectangleByDisplayNumber(displayNumber, true, monInfoLeft, monInfoTop, monInfoRight, monInfoBottom)
         return false
 
+    ; Require current window bounds and frame offsets before comparing monitor edges.
     if !WinGetPosEx(movedHwndID, movedX, movedY, movedW, movedH, movedOffsetX, movedOffsetY)
         return false
 
@@ -22604,6 +23393,7 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
     c_originalMovedH := movedH
     c_originalMovedW := movedW
 
+    ; Stop for an undocked window before searching for docking partners.
     if (!movedDocksToLeft && !movedDocksToRight && !movedDocksToTop && !movedDocksToBottom)
         return false
 
@@ -22662,20 +23452,26 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
     ; axes before deciding whether the lower-z-order docked fallback is needed.
     ; CASE 1 / CASE 2 selector:
     ; vertical adjacent-fit path for top-docked or bottom-docked moved windows.
+    ; Choose a vertical fitting edge only outside the full-height side-fitting mode.
     if (!fullHeightSideFitMode) {
+        ; Prefer the top docking edge when selecting a vertical partner direction.
         if (movedDocksToTop)
             verticalPartnerEdgeToMatch := "top"
+        ; Use the bottom docking edge when the window is not docked at the top.
         else if (movedDocksToBottom)
             verticalPartnerEdgeToMatch := "bottom"
     }
 
     ; CASE 3 / CASE 4 selector:
     ; normal left-docked or right-docked side-fit path.
+    ; Choose a horizontal fitting edge only outside the dedicated full-height mode.
     if (!fullHeightSideFitMode) {
+        ; Prefer the left docking edge when selecting a horizontal partner direction.
         if (movedDocksToLeft) {
             horizontalPartnerEdgeToMatch := "left"
             sideFitLabel                 := "Left-edge"
         }
+        ; Use the right docking edge when the left-edge case did not apply.
         else if (movedDocksToRight) {
             horizontalPartnerEdgeToMatch := "right"
             sideFitLabel                 := "Right-edge"
@@ -22695,9 +23491,12 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
     ; side to that partner edge.
     ; CASE 1 / CASE 2:
     ; top-docked or bottom-docked moved window searches for one vertical partner.
+    ; Search the selected vertical direction before considering alternative partner directions.
     if (verticalPartnerEdgeToMatch != "") {
         adjacentVerticalHwndID := _FindBestVisibleEdgeTouchingWindow(movedHwndID, displayNumber, edgeTouchTolerance, 2, 100, 100, verticalPartnerEdgeToMatch, edgeGapTolerance, movedX, movedY, movedW, movedH, collectDebugTrace)
+        ; Record this vertical search only when detailed diagnostics were requested.
         if (collectDebugTrace) {
+            ; Label a top-edge partner search before using the bottom-edge label.
             if (verticalPartnerEdgeToMatch = "top")
                 verticalDebugText := "Top-edge adjacent fit candidate:`n" lastDockPartnerSearchDebug
             else
@@ -22705,14 +23504,17 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
             fitDebugText := verticalDebugText
         }
     }
+    ; For a side-docked window without a chosen vertical edge, compare partners above and below.
     else if ((movedDocksToLeft || movedDocksToRight) && !fullHeightSideFitMode) {
         topSideCandidateHwndID    := _FindBestVisibleEdgeTouchingWindow(movedHwndID, displayNumber, edgeTouchTolerance, 1, 60, 60, "bottom", edgeGapTolerance, movedX, movedY, c_originalMovedW, c_originalMovedH, collectDebugTrace)
+        ; Capture the upper-partner search details only when diagnostics are enabled.
         if (collectDebugTrace)
             topSideDebugText := "Top-side adjacent fit candidate:`n" lastDockPartnerSearchDebug
         else
             topSideDebugText := ""
 
         bottomSideCandidateHwndID := _FindBestVisibleEdgeTouchingWindow(movedHwndID, displayNumber, edgeTouchTolerance, 1, 60, 60, "top", edgeGapTolerance, movedX, movedY, c_originalMovedW, c_originalMovedH, collectDebugTrace)
+        ; Capture the lower-partner search details only when diagnostics are enabled.
         if (collectDebugTrace)
             bottomSideDebugText := "Bottom-side adjacent fit candidate:`n" lastDockPartnerSearchDebug
         else
@@ -22723,12 +23525,16 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
         topSideGap := ""
         topSideOverlap := ""
 
+        ; Score the upper candidate only when that search returned a window.
         if (topSideCandidateHwndID)
             _GetEdgeTouchingWindowScore(movedX, movedY, c_originalMovedW, c_originalMovedH, topSideCandidateHwndID, "bottom", topSideGap, topSideOverlap)
+        ; Score the lower candidate only when that search returned a window.
         if (bottomSideCandidateHwndID)
             _GetEdgeTouchingWindowScore(movedX, movedY, c_originalMovedW, c_originalMovedH, bottomSideCandidateHwndID, "top", bottomSideGap, bottomSideOverlap)
 
+        ; Compare both vertical candidates before falling back to a single available candidate.
         if (topSideCandidateHwndID && bottomSideCandidateHwndID) {
+            ; Prefer the smaller vertical gap, breaking equal gaps by horizontal overlap.
             if (topSideGap < bottomSideGap || (topSideGap = bottomSideGap && topSideOverlap >= bottomSideOverlap)) {
                 adjacentVerticalHwndID           := topSideCandidateHwndID
                 verticalFitUsesReleasedOuterEdge := true
@@ -22740,25 +23546,32 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
                 verticalPartnerEdgeToMatch       := "top"
             }
         }
+        ; Use the upper candidate when the two-candidate comparison did not apply.
         else if (topSideCandidateHwndID) {
             adjacentVerticalHwndID           := topSideCandidateHwndID
             verticalFitUsesReleasedOuterEdge := true
             verticalPartnerEdgeToMatch       := "bottom"
         }
+        ; Use the lower candidate when no upper candidate was available.
         else if (bottomSideCandidateHwndID) {
             adjacentVerticalHwndID           := bottomSideCandidateHwndID
             verticalFitUsesReleasedOuterEdge := true
             verticalPartnerEdgeToMatch       := "top"
         }
 
+        ; Combine vertical-search diagnostics only after the partner choice is made.
         if (collectDebugTrace) {
+            ; Start the combined trace with the upper search when no earlier text exists.
             if (fitDebugText = "")
                 fitDebugText := topSideDebugText
+            ; Append upper-search text only when it contains diagnostic details.
             else if (topSideDebugText != "")
                 fitDebugText .= "`n`n" topSideDebugText
 
+            ; Start the combined trace with the lower search if it is still empty.
             if (fitDebugText = "")
                 fitDebugText := bottomSideDebugText
+            ; Append lower-search text only when it contains diagnostic details.
             else if (bottomSideDebugText != "")
                 fitDebugText .= "`n`n" bottomSideDebugText
         }
@@ -22766,10 +23579,13 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
 
     ; CASE 3 / CASE 4:
     ; normal left-docked or right-docked moved window searches for one side partner.
+    ; Search the selected horizontal direction before trying mode-specific alternatives.
     if (horizontalPartnerEdgeToMatch != "") {
         adjacentSideHwndID := _FindBestVisibleEdgeTouchingWindow(movedHwndID, displayNumber, edgeTouchTolerance, 1, 100, 100, horizontalPartnerEdgeToMatch, edgeGapTolerance, movedX, movedY, c_originalMovedW, c_originalMovedH, collectDebugTrace)
+        ; Capture the horizontal search details only when diagnostics are enabled.
         if (collectDebugTrace) {
             sideDebugText := sideFitLabel " adjacent fit candidate:`n" lastDockPartnerSearchDebug
+            ; Start the trace here when no vertical-search text has already been collected.
             if (fitDebugText = "")
                 fitDebugText := sideDebugText
             else
@@ -22779,6 +23595,7 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
     ; CASE 3A / CASE 4A:
     ; full-height moved window probes both side candidates first, then either
     ; shifts the whole window or falls back to resize on monitor overflow.
+    ; Compare both horizontal directions for the dedicated full-height fitting mode.
     else if (fullHeightSideFitMode) {
         minHorizontalOverlap := 60
         minVerticalOverlap   := 60
@@ -22786,12 +23603,14 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
         l_edgeTouchTolerance := 50
 
         leftSideCandidateHwndID  := _FindBestVisibleEdgeTouchingWindow(movedHwndID, displayNumber, l_edgeTouchTolerance, 1, minHorizontalOverlap, minVerticalOverlap, "right", l_edgeGapTolerance, movedX, movedY, c_originalMovedW, c_originalMovedH, collectDebugTrace)
+        ; Capture left-side search details only when diagnostics were requested.
         if (collectDebugTrace)
             leftSideDebugText := "Full-height left-side adjacent fit candidate:`n" lastDockPartnerSearchDebug
         else
             leftSideDebugText := ""
 
         rightSideCandidateHwndID := _FindBestVisibleEdgeTouchingWindow(movedHwndID, displayNumber, l_edgeTouchTolerance, 1, minHorizontalOverlap, minVerticalOverlap,  "left", l_edgeGapTolerance, movedX, movedY, c_originalMovedW, c_originalMovedH, collectDebugTrace)
+        ; Capture right-side search details only when diagnostics were requested.
         if (collectDebugTrace)
             rightSideDebugText := "Full-height right-side adjacent fit candidate:`n" lastDockPartnerSearchDebug
         else
@@ -22802,12 +23621,16 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
         rightSideGap := ""
         rightSideOverlap := ""
 
+        ; Score the left candidate only when its search returned a window.
         if (leftSideCandidateHwndID)
             _GetEdgeTouchingWindowScore(movedX, movedY, c_originalMovedW, c_originalMovedH, leftSideCandidateHwndID, "right", leftSideGap, leftSideOverlap)
+        ; Score the right candidate only when its search returned a window.
         if (rightSideCandidateHwndID)
             _GetEdgeTouchingWindowScore(movedX, movedY, c_originalMovedW, c_originalMovedH, rightSideCandidateHwndID, "left", rightSideGap, rightSideOverlap)
 
+        ; Compare both horizontal candidates before accepting a single available candidate.
         if (leftSideCandidateHwndID && rightSideCandidateHwndID) {
+            ; Prefer the smaller horizontal gap, breaking equal gaps by vertical overlap.
             if (leftSideGap < rightSideGap || (leftSideGap = rightSideGap && leftSideOverlap >= rightSideOverlap)) {
                 adjacentSideHwndID           := leftSideCandidateHwndID
                 horizontalPartnerEdgeToMatch := "right"
@@ -22819,37 +23642,47 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
                 sideFitLabel                 := "Full-height right-side"
             }
         }
+        ; Use the left candidate when the two-candidate comparison did not apply.
         else if (leftSideCandidateHwndID) {
             adjacentSideHwndID           := leftSideCandidateHwndID
             horizontalPartnerEdgeToMatch := "right"
             sideFitLabel                 := "Full-height left-side"
         }
+        ; Use the right candidate when no left candidate was available.
         else if (rightSideCandidateHwndID) {
             adjacentSideHwndID           := rightSideCandidateHwndID
             horizontalPartnerEdgeToMatch := "left"
             sideFitLabel                 := "Full-height right-side"
         }
 
+        ; Combine full-height search diagnostics after choosing the horizontal partner.
         if (collectDebugTrace) {
+            ; Start the combined trace with the left search when it is empty.
             if (fitDebugText = "")
                 fitDebugText := leftSideDebugText
+            ; Append left-search text only when it contains diagnostic details.
             else if (leftSideDebugText != "")
                 fitDebugText .= "`n`n" leftSideDebugText
 
+            ; Start the combined trace with the right search if it is still empty.
             if (fitDebugText = "")
                 fitDebugText := rightSideDebugText
+            ; Append right-search text only when it contains diagnostic details.
             else if (rightSideDebugText != "")
                 fitDebugText .= "`n`n" rightSideDebugText
         }
     }
+    ; For a top- or bottom-docked window, compare side partners after the earlier modes.
     else if (movedDocksToTop || movedDocksToBottom) {
         leftSideCandidateHwndID  := _FindBestVisibleEdgeTouchingWindow(movedHwndID, displayNumber, edgeTouchTolerance, 1, 60, 60, "right", edgeGapTolerance, movedX, movedY, c_originalMovedW, c_originalMovedH, collectDebugTrace)
+        ; Capture this mode's left-search details only when diagnostics are enabled.
         if (collectDebugTrace)
             leftSideDebugText := "Left-side adjacent fit candidate:`n" lastDockPartnerSearchDebug
         else
             leftSideDebugText := ""
 
         rightSideCandidateHwndID := _FindBestVisibleEdgeTouchingWindow(movedHwndID, displayNumber, edgeTouchTolerance, 1, 60, 60, "left", edgeGapTolerance, movedX, movedY, c_originalMovedW, c_originalMovedH, collectDebugTrace)
+        ; Capture this mode's right-search details only when diagnostics are enabled.
         if (collectDebugTrace)
             rightSideDebugText := "Right-side adjacent fit candidate:`n" lastDockPartnerSearchDebug
         else
@@ -22860,12 +23693,16 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
         rightSideGap := ""
         rightSideOverlap := ""
 
+        ; Score the left candidate only when the search found a window.
         if (leftSideCandidateHwndID)
             _GetEdgeTouchingWindowScore(movedX, movedY, c_originalMovedW, c_originalMovedH, leftSideCandidateHwndID, "right", leftSideGap, leftSideOverlap)
+        ; Score the right candidate only when the search found a window.
         if (rightSideCandidateHwndID)
             _GetEdgeTouchingWindowScore(movedX, movedY, c_originalMovedW, c_originalMovedH, rightSideCandidateHwndID, "left", rightSideGap, rightSideOverlap)
 
+        ; Compare both side candidates before handling a single available candidate.
         if (leftSideCandidateHwndID && rightSideCandidateHwndID) {
+            ; Prefer the smaller side gap, breaking equal gaps by vertical overlap.
             if (leftSideGap < rightSideGap || (leftSideGap = rightSideGap && leftSideOverlap >= rightSideOverlap)) {
                 adjacentSideHwndID           := leftSideCandidateHwndID
                 horizontalPartnerEdgeToMatch := "right"
@@ -22879,12 +23716,14 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
                 sideFitAnchorsDroppedLeftOrRightSide := true
             }
         }
+        ; Use the left candidate when the two-candidate comparison did not apply.
         else if (leftSideCandidateHwndID) {
             adjacentSideHwndID          := leftSideCandidateHwndID
             horizontalPartnerEdgeToMatch := "right"
             sideFitLabel                 := "Left-side"
             sideFitAnchorsDroppedLeftOrRightSide := true
         }
+        ; Use the right candidate when no left candidate was available.
         else if (rightSideCandidateHwndID) {
             adjacentSideHwndID           := rightSideCandidateHwndID
             horizontalPartnerEdgeToMatch := "left"
@@ -22892,14 +23731,19 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
             sideFitAnchorsDroppedLeftOrRightSide := true
         }
 
+        ; Combine side-search diagnostics after the partner selection is complete.
         if (collectDebugTrace) {
+            ; Start the combined trace with the left search when no earlier text exists.
             if (fitDebugText = "")
                 fitDebugText := leftSideDebugText
+            ; Append left-search text only when it contains diagnostic details.
             else if (leftSideDebugText != "")
                 fitDebugText .= "`n`n" leftSideDebugText
 
+            ; Start the combined trace with the right search if it is still empty.
             if (fitDebugText = "")
                 fitDebugText := rightSideDebugText
+            ; Append right-search text only when it contains diagnostic details.
             else if (rightSideDebugText != "")
                 fitDebugText .= "`n`n" rightSideDebugText
         }
@@ -22915,10 +23759,13 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
     ; CASE 5:
     ; if no adjacent partner matched, inspect the first docked lower-z-order
     ; template window and only borrow width/height when edge pairs already align.
+    ; Search for a lower stacked docking template only when no adjacent partner was found.
     if (!didFindAdjacentPartner) {
         fallbackTemplateHwndID := _FindFirstDockedWindowBelowInZOrder(movedHwndID, displayNumber, 2, collectDebugTrace)
+        ; Capture the fallback search details only when diagnostics were requested.
         if (collectDebugTrace) {
             fallbackDebugText := "Lower-z-order docked fallback candidate:`n" lastDockPartnerSearchDebug
+            ; Start the combined trace here when the preceding searches produced no text.
             if (fitDebugText = "")
                 fitDebugText := fallbackDebugText
             else
@@ -22934,13 +23781,16 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
     ; left/right-docked window, first shift its complete released rectangle away
     ; from an above/below partner; resize only when that shift would cross the
     ; monitor work area's top or bottom.
+    ; Calculate a vertical fit only for a valid distinct partner outside full-height side mode.
     if (!fullHeightSideFitMode && verticalHwndID && verticalHwndID != movedHwndID && WinGetPosEx(verticalHwndID, verticalWinX, verticalWinY, verticalWinW, verticalWinH)) {
         c_verticalPartnerRightEdge := verticalWinX + verticalWinW
         c_verticalPartnerW         := verticalWinW
         c_verticalPartnerX         := verticalWinX
         c_verticalWinBottomEdge    := verticalWinY + verticalWinH
 
+        ; Try preserving the released window height when this partner-selection mode permits it.
         if (verticalFitUsesReleasedOuterEdge) {
+            ; Place the unchanged-height window above a partner whose top edge was selected.
             if (verticalPartnerEdgeToMatch = "top") {
                 ; A partner below pushes the complete moved window upward so
                 ; its height is preserved. If that would cross the work-area
@@ -22960,6 +23810,7 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
                 targetOuterHeight := targetBottomEdge - targetTopEdge
             }
         }
+        ; Otherwise calculate a top-docked resize before using the bottom-docked alternative.
         else if (verticalPartnerEdgeToMatch = "top") {
             ; Top-docked moved window: place it at the monitor's visual top edge
             ; and size it down until its bottom edge lands flush against the
@@ -22978,14 +23829,18 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
 
         ; A projected-bounds check precedes WinMove so move-first fitting never
         ; sends the window through the taskbar or the opposite monitor edge.
+        ; Attempt a vertical move without resizing only when a move target was calculated.
         if (verticalMoveOnlyTargetY != "") {
             projectedMoveOnlyBottomEdge := verticalMoveOnlyTargetY + c_originalMovedH
+            ; Require the unchanged-height move to fit inside the work area before applying it.
             if (   verticalMoveOnlyTargetY >= monInfoTop && projectedMoveOnlyBottomEdge <= monInfoBottom)
             {
                 WinMove, ahk_id %movedHwndID%, , , %verticalMoveOnlyTargetY%
                 WaitForStableWindow(movedHwndID)
+                ; Read the resulting bounds before accepting the attempted vertical move.
                 if (WinGetPosEx(movedHwndID, movedPostMoveX, movedPostMoveY, movedPostMoveW, movedPostMoveH)) {
                     movedPostMoveBottomEdge := movedPostMoveY + movedPostMoveH
+                    ; Accept the move-only fit only when its actual bounds remain within work-area tolerance.
                     if (   movedPostMoveY >= (monInfoTop - strictDockEdgeTolerance)
                         && movedPostMoveBottomEdge <= (monInfoBottom + strictDockEdgeTolerance))
                     {
@@ -22997,6 +23852,7 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
             }
         }
 
+        ; Resize vertically only when move-only fitting failed and the calculated height is positive.
         if (!usedVerticalMoveOnlyFit && targetOuterHeight > 0) {
             targetMoveY      := targetTopEdge
             targetMoveHeight := targetOuterHeight + 2*Abs(movedOffsetY) + 1
@@ -23009,13 +23865,16 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
 
     ; Hierarchy step 4: side alignment is resolved independently so a corner-docked release can fit
     ; against one window vertically and another horizontally in the same pass.
+    ; Calculate a side fit only when the selected partner still exists and has readable bounds.
     if (sideHwndID && sideHwndID != movedHwndID && WinGetPosEx(sideHwndID, sideWinX, sideWinY, sideWinW, sideWinH)) {
         c_sidePartnerBottomEdge := sideWinY + sideWinH
         c_sidePartnerH          := sideWinH
         c_sidePartnerY          := sideWinY
         c_sideRightEdge         := sideWinX + sideWinW
 
+        ; Preserve the dropped side anchor before considering the other horizontal fitting modes.
         if (sideFitAnchorsDroppedLeftOrRightSide && !topBottomOnlySideMoveMode) {
+            ; For a left partner edge, retain the dropped left edge while calculating the new width.
             if (horizontalPartnerEdgeToMatch = "left") {
                 ; Top/bottom plus side-docked moved window: keep its released
                 ; left edge fixed and resize its right edge until it reaches
@@ -23032,15 +23891,18 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
                 targetOuterWidth := targetRightEdge - targetLeftEdge
             }
         }
+        ; Handle a left partner edge after the dropped-anchor mode has been ruled out.
         else if (horizontalPartnerEdgeToMatch = "left") {
             ; CASE 3A / CASE 1 / CASE 2 right-side partner path:
             ; full-height windows keep the normal left-edge resize only when
             ; the released window was already intentionally left-docked.
             ; Otherwise, and for CASE 1 / CASE 2 top-only or bottom-only
             ; releases, preserve width and shift the whole window first.
+            ; Use work-area bounds for full-height or top/bottom-only side fitting.
             if (fullHeightSideFitMode || topBottomOnlySideMoveMode) {
                 targetLeftEdge   := monInfoLeft
                 targetOuterWidth := sideWinX - targetLeftEdge
+                ; Offer a move-only target when the mode or current docking permits horizontal movement.
                 if (topBottomOnlySideMoveMode || !movedDocksToLeft)
                     sideMoveOnlyTargetX := sideWinX - movedW + movedOffsetX
             }
@@ -23052,12 +23914,14 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
             }
         }
         else {
+            ; Use work-area bounds for the corresponding right-side fitting modes.
             if (fullHeightSideFitMode || topBottomOnlySideMoveMode) {
                 ; CASE 4A / CASE 1 / CASE 2 left-side partner path:
                 ; mirror the left-edge move-first rule for left-side partners.
                 targetLeftEdge   := c_sideRightEdge
                 targetRightEdge  := monInfoRight
                 targetOuterWidth := targetRightEdge - targetLeftEdge
+                ; Offer a move-only target when this mode or the current right docking permits movement.
                 if (topBottomOnlySideMoveMode || !movedDocksToRight)
                     sideMoveOnlyTargetX := c_sideRightEdge + movedOffsetX
             }
@@ -23072,11 +23936,14 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
 
         ; CASE 3A / CASE 4A / CASE 1 / CASE 2 move-first verification:
         ; accept the shift only if the post-move window still stays on-monitor.
+        ; Try the horizontal move-only target before falling back to a width change.
         if (sideMoveOnlyTargetX != "") {
             WinMove, ahk_id %movedHwndID%, , %sideMoveOnlyTargetX%
             WaitForStableWindow(movedHwndID)
+            ; Read the resulting bounds before accepting the attempted horizontal move.
             if (WinGetPosEx(movedHwndID, movedPostMoveX, movedPostMoveY, movedPostMoveW, movedPostMoveH)) {
                 movedPostMoveRightEdge  := movedPostMoveX + movedPostMoveW
+                ; Accept move-only fitting only when the actual horizontal bounds remain in the work area.
                 if (   movedPostMoveX >= (monInfoLeft - strictDockEdgeTolerance)
                     && movedPostMoveRightEdge <= (monInfoRight + strictDockEdgeTolerance))
                 {
@@ -23086,6 +23953,7 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
                 }
             }
         }
+        ; Resize horizontally only when move-only fitting failed and the calculated width is positive.
         if (!usedSideMoveOnlyFit && targetOuterWidth > 0) {
             ; CASE 3A / CASE 4A / CASE 1 / CASE 2 resize fallback:
             ; Preserve the original non-client offset while expanding the moved
@@ -23103,6 +23971,7 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
     ; nearly aligned with the released window. This treats the candidate as a size
     ; template rather than
     ; as an opposite boundary against the monitor edge.
+    ; Use the fallback template only without an adjacent partner and with valid distinct bounds.
     if (   !didFindAdjacentPartner
         && fallbackTemplateHwndID
         && fallbackTemplateHwndID != movedHwndID
@@ -23116,7 +23985,9 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
         fallbackMatchWidth  := (   Abs(movedX           - fallbackWinX)       <= edgeTouchTolerance
                                 && Abs(c_movedRightEdge - c_fallbackRightEdge) <= edgeTouchTolerance)
 
+        ; Apply fallback geometry only when at least one pair of window edges already matches.
         if (fallbackMatchWidth || fallbackMatchHeight) {
+            ; Copy the template's horizontal bounds only when the horizontal edges match.
             if (fallbackMatchWidth) {
                 targetMoveX     := fallbackWinX + movedOffsetX
                 targetMoveWidth := fallbackWinW + 2*Abs(movedOffsetX)
@@ -23126,6 +23997,7 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
                 targetMoveWidth := ""
             }
 
+            ; Copy the template's vertical bounds only when the vertical edges match.
             if (fallbackMatchHeight) {
                 targetMoveY      := fallbackWinY
                 targetMoveHeight := fallbackWinH + 2*Abs(movedOffsetY) + 1
@@ -23143,12 +24015,14 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
     ; If a top/bottom fit succeeded but no left/right partner qualified, allow
     ; the moved window to inherit the vertical partner's width when both of its
     ; vertical edges were already nearly aligned with that partner at release.
+    ; After a vertical-only fit, match the partner width only when both horizontal edges are close.
     if (   didVerticalFit && !didSideFit
         && Abs(movedX             - c_verticalPartnerX)         <= edgeTouchTolerance
         && Abs(c_movedRightEdge   - c_verticalPartnerRightEdge) <= edgeTouchTolerance)
     {
         targetMoveX     := c_verticalPartnerX + movedOffsetX
         targetMoveWidth := c_verticalPartnerW + 2*Abs(movedOffsetX)
+        ; Require a positive corrected width before applying the final horizontal adjustment.
         if (targetMoveWidth > 0) {
             WinMove, ahk_id %movedHwndID%, , %targetMoveX%, , %targetMoveWidth%
             didFitWindow := true
@@ -23159,18 +24033,21 @@ FitMovedWindowAgainstOthers(movedHwndID, displayNumber := 0, edgeGapTolerance :=
     ; side fit succeeded but no separate vertical partner qualified, allow the
     ; moved window to inherit the side partner's height when both of its
     ; horizontal edges were already nearly aligned with that partner at release.
+    ; After a resized side-only fit, match height only outside full-height mode and with aligned vertical edges.
     if (   didSideFit && !didVerticalFit && !usedSideMoveOnlyFit && !fullHeightSideFitMode
         && Abs(movedY              - c_sidePartnerY)          <= edgeTouchTolerance
         && Abs(c_movedBottomEdge   - c_sidePartnerBottomEdge) <= edgeTouchTolerance)
     {
         targetMoveY      := c_sidePartnerY
         targetMoveHeight := c_sidePartnerH + 2*Abs(movedOffsetY) + 1
+        ; Require a positive corrected height before applying the final vertical adjustment.
         if (targetMoveHeight > 0) {
             WinMove, ahk_id %movedHwndID%, , , %targetMoveY%, , %targetMoveHeight%
             didFitWindow := true
         }
     }
 
+    ; Publish the collected diagnostic text only after the fitting operations have finished.
     if (fitDebugText != "") {
         lastDockPartnerSearchDebug := fitDebugText
         ToolTip, % lastDockPartnerSearchDebug
@@ -23504,12 +24381,14 @@ _GetExplorerFolderIdentityFromShellBrowser(shellBrowser, ByRef failureReason := 
     ; Reset the diagnostic output so success cannot retain a reason from an earlier call.
     failureReason := ""
     ; QueryActiveShellView requires an acquired IShellBrowser pointer for the active Explorer tab.
+    ; Reject a missing browser interface before making any native shell-view query.
     if (!shellBrowser) {
         failureReason := "shell_browser_unavailable"
         return ""
     }
 
     ; Convert the textual interface GUIDs once because their binary forms are reused by every COM query.
+    ; Initialize interface identifiers once before querying folder interfaces with their binary forms.
     if (!iidReady) {
         ; Allocate the exact 16-byte storage required for each binary IID.
         VarSetCapacity(IID_IFolderView, 16, 0)
@@ -23523,6 +24402,7 @@ _GetExplorerFolderIdentityFromShellBrowser(shellBrowser, ByRef failureReason := 
             , "Int")
         ; Cache readiness only when both HRESULT values report success because both IIDs are required below.
         iidReady := (folderViewIidHr >= 0 && persistFolderIidHr >= 0)
+        ; Stop after failed identifier conversion before those buffers can be used in COM queries.
         if (!iidReady) {
             failureReason := "iid_initialization_failed"
             return ""
@@ -23540,6 +24420,7 @@ _GetExplorerFolderIdentityFromShellBrowser(shellBrowser, ByRef failureReason := 
     try {
         ; Query the visible tab's IShellView so an inactive Explorer tab cannot supply the path.
         queryViewHr := DllCall(NumGet(NumGet(shellBrowser + 0) + 15*A_PtrSize) , "Ptr", shellBrowser , "Ptr*", shellView , "Int")
+        ; Record an unavailable active view before the nested folder-interface queries are allowed to run.
         if (queryViewHr < 0 || !shellView)
             failureReason := "active_shell_view_unavailable"
         else {
@@ -23549,6 +24430,7 @@ _GetExplorerFolderIdentityFromShellBrowser(shellBrowser, ByRef failureReason := 
                 , "Ptr", &IID_IFolderView
                 , "Ptr*", folderView
                 , "Int")
+            ; Record a missing folder view before asking it for the persistent-folder interface.
             if (queryFolderViewHr < 0 || !folderView)
                 failureReason := "folder_view_unavailable"
             else {
@@ -23558,11 +24440,13 @@ _GetExplorerFolderIdentityFromShellBrowser(shellBrowser, ByRef failureReason := 
                     , "Ptr", &IID_IPersistFolder2
                     , "Ptr*", persistFolder
                     , "Int")
+                ; Record a missing persistent folder before requesting an owned absolute folder identifier.
                 if (getFolderHr < 0 || !persistFolder)
                     failureReason := "persist_folder_unavailable"
                 else {
                     ; GetCurFolder clones the PIDL; this function releases it with CoTaskMemFree below.
                     getCurFolderHr := DllCall(NumGet(NumGet(persistFolder + 0) + 5*A_PtrSize) , "Ptr", persistFolder , "Ptr*", folderPidl , "Int")
+                    ; Record a missing folder identifier before converting it into a parsing-name string.
                     if (getCurFolderHr < 0 || !folderPidl)
                         failureReason := "current_folder_pidl_unavailable"
                     else {
@@ -23572,11 +24456,13 @@ _GetExplorerFolderIdentityFromShellBrowser(shellBrowser, ByRef failureReason := 
                             , "UInt", SIGDN_DESKTOPABSOLUTEPARSING
                             , "Ptr*", folderNamePtr
                             , "Int")
+                        ; Record a failed name conversion before dereferencing the returned string pointer.
                         if (getNameHr < 0 || !folderNamePtr)
                             failureReason := "folder_parsing_name_unavailable"
                         else {
                             folderIdentity := StrGet(folderNamePtr, "UTF-16")
                             ; Treat an allocated but empty parsing name as failure because it cannot prove a path.
+                            ; Reject an allocated but empty name after conversion because it cannot prove a folder identity.
                             if (folderIdentity = "")
                                 failureReason := "folder_parsing_name_empty"
                         }
@@ -23592,16 +24478,21 @@ _GetExplorerFolderIdentityFromShellBrowser(shellBrowser, ByRef failureReason := 
     }
 
     ; SHGetNameFromIDList allocates its string with the COM task allocator, so release it with CoTaskMemFree.
+    ; Free the returned name allocation only if acquired, before releasing the folder interfaces.
     if (folderNamePtr)
         DllCall("ole32\CoTaskMemFree", "Ptr", folderNamePtr)
     ; GetCurFolder returns a cloned PIDL owned by this function, so release that allocation independently.
+    ; Free the independently owned folder identifier before releasing its persistent-folder reference.
     if (folderPidl)
         DllCall("ole32\CoTaskMemFree", "Ptr", folderPidl)
     ; Release each reference-counted COM interface in reverse acquisition order for predictable cleanup.
+    ; Release the persistent-folder reference first, reversing its acquisition from the folder view.
     if (persistFolder)
         ObjRelease(persistFolder)
+    ; Release the folder-view reference after its dependent persistent-folder reference is no longer needed.
     if (folderView)
         ObjRelease(folderView)
+    ; Release the original shell-view reference last, after all interfaces queried from it are released.
     if (shellView)
         ObjRelease(shellView)
 
@@ -23823,14 +24714,17 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
     static IID_IShellBrowser := "{000214E2-0000-0000-C000-000000000046}"
 
     ; Default to the foreground window so callers can omit an HWND when querying the active Explorer location.
+    ; Default an omitted target to the foreground window before validating its identity.
     if (!hwnd)
         hwnd := WinExist("A")
 
     ; Stop when no target window exists because neither class lookup nor location resolution can succeed.
+    ; Reject an unresolved target before asking Windows for its live class.
     if (!hwnd)
         return ""
 
     ; Confirm the HWND still identifies a live window because deferred navigation timers can outlive their target.
+    ; Reject a stale HWND before class-specific location discovery can read an unrelated replacement.
     if (!DllCall("user32\IsWindow", "Ptr", hwnd, "Int"))
         return ""
 
@@ -23838,10 +24732,12 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
     WinGetClass, winClass, ahk_id %hwnd%
 
     ; Delegate #32770 candidates to the resolver, which confirms a file view before sending common-dialog messages.
+    ; Delegate common dialogs to their folder resolver before entering Explorer-only COM and toolbar paths.
     if (winClass = "#32770")
         return _ResolveDialogFolderLocation(hwnd, "", traceRequestId).path
 
     ; Reject unrelated windows because the remaining COM and toolbar logic is specific to Explorer hosts.
+    ; Reject non-Explorer hosts after the common-dialog route has been considered.
     if (winClass != "CabinetWClass")
         return ""
 
@@ -23851,11 +24747,13 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
     navigationReadState := _BeginExplorerNavigationPathRead(hwnd)
 
     ; Preserve the Windows 10 title-based behavior because that Explorer version exposes useful location text there.
+    ; Use the existing older-Windows title route before the Windows 11 tab-aware shell lookup.
     if (!k_isWin11) {
         ; Read the Explorer title because this legacy branch returns it as the current location label.
         WinGetTitle, expTitle, ahk_id %hwnd%
 
         ; Recognize common virtual and user folders explicitly because their titles may not be filesystem paths.
+        ; Recognize the named special folders before returning the remaining legacy title fallback.
         if (   InStr(expTitle, "This PC"    , True)
             || InStr(expTitle, "Home"       , True)
             || InStr(expTitle, "Downloads"  , True)
@@ -23875,6 +24773,7 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
     }
 
     ; Lazily create Shell.Application so the matching Explorer tab object can supply its IShellBrowser interface.
+    ; Create the shared Shell.Application object only when absent, before cached-tab or collection queries.
     if !IsObject(shellApp) {
         shellAppStartTick := A_TickCount
         try
@@ -23883,6 +24782,7 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
         {
             ; Clear a failed COM object so a later call can retry after Explorer or COM recovers.
             shellApp := ""
+            ; Trace failed Shell.Application creation before returning an unavailable path.
             if (traceRequestId != "")
                 _DebugTrace_ExplorerCtrlAdd("explorer_path_shell_app_create"
                     , "elapsedMs=" . (A_TickCount - shellAppStartTick)
@@ -23890,6 +24790,7 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
             ; Return no path because continuing without Shell.Application would make the primary lookup invalid.
             return ""
         }
+        ; Trace successful Shell.Application creation before the active-tab lookup begins.
         if (traceRequestId != "")
             _DebugTrace_ExplorerCtrlAdd("explorer_path_shell_app_create"
                 , "elapsedMs=" . (A_TickCount - shellAppStartTick)
@@ -23901,6 +24802,7 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
     ; Resolve the active ShellTabWindowClass child because one CabinetWClass can host multiple Explorer tabs.
     activeTabStartTick := A_TickCount
     ControlGet, activeTabHwnd, Hwnd,, ShellTabWindowClass1, % "ahk_id " hwnd
+    ; Trace the completed active-tab lookup before consulting any cached shell window.
     if (traceRequestId != "")
         _DebugTrace_ExplorerCtrlAdd("explorer_path_active_tab_lookup"
             , "elapsedMs=" . (A_TickCount - activeTabStartTick)
@@ -23910,19 +24812,25 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
     ; Start without cached state so the following checks run only for a previously observed Explorer HWND.
     cacheItem := ""
     ; Retrieve this host's cache entry because it may avoid a full Shell.Application.Windows enumeration.
+    ; Load a per-host cache entry only when one exists, before checking its tab identity.
     if (cacheMap.HasKey(hwnd))
         cacheItem := cacheMap[hwnd]
 
     ; Reuse cached state only when it is a valid object because failed or empty entries cannot safely be dereferenced.
+    ; Try an available cached host before scanning the full shell-window collection.
     if (IsObject(cacheItem)) {
+        ; Reconnect observation only for the same active tab and a retained shell object before using its cache.
         if (cacheItem.activeTabHwnd = activeTabHwnd && IsObject(cacheItem.shellWin))
             _EnsureExplorerNavigationObserver(cacheItem.shellWin, hwnd, activeTabHwnd)
 
         ; Apply a 10 ms throttle because tight polling loops do not need to repeat COM work within the same instant.
+        ; Allow the short cache throttle only without a pending navigation event, before performing a new path read.
         if (!navigationReadState.hadPendingEvent && A_TickCount - cacheItem.lastTick < 10)
         {
             ; Require the same active tab because a cached path from another tab would report the wrong directory.
+            ; Return a throttled path only when the cached tab still matches the live active tab.
             if (cacheItem.activeTabHwnd = activeTabHwnd) {
+                ; Trace the cache hit immediately before returning without another native or automation path query.
                 if (traceRequestId != "")
                     _DebugTrace_ExplorerCtrlAdd("explorer_path_cache_throttle_hit"
                         , "cacheAgeMs=" . (A_TickCount - cacheItem.lastTick)
@@ -23932,6 +24840,7 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
         }
 
         ; Reuse the cached shell COM window only for the same tab so navigation can be sampled without rescanning all windows.
+        ; Refresh a cached shell object only for the same active tab before falling back to collection enumeration.
         if (cacheItem.activeTabHwnd = activeTabHwnd && IsObject(cacheItem.shellWin))
         {
             ; Initialize the refreshed path as empty so a native or automation failure cannot preserve an obsolete value.
@@ -23949,8 +24858,10 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
                 cachedPath := ""
                 cachedNativeFailureReason := "shell_browser_query_exception"
             }
+            ; Release an acquired cached browser interface after its native folder query, before later fallbacks.
             if (cachedShellBrowser)
                 ObjRelease(cachedShellBrowser)
+            ; Trace the cached native read after releasing its temporary interface.
             if (traceRequestId != "")
                 _DebugTrace_ExplorerCtrlAdd("explorer_path_cached_native_read"
                     , "elapsedMs=" . (A_TickCount - cachedNativeStartTick)
@@ -23959,12 +24870,14 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
                     . " path=[" . cachedPath . "]", False, traceRequestId)
 
             ; Preserve Folder.Self.Path only as a compatibility fallback when the native folder-PIDL chain is unavailable.
+            ; Try the cached object's automation path only when its native folder-identity query produced no path.
             if (cachedPath = "") {
                 cachedAutomationStartTick := A_TickCount
                 try
                     cachedPath := _NormalizeExplorerFolderIdentity(cacheItem.shellWin.Document.Folder.Self.Path)
                 catch
                     cachedPath := ""
+                ; Trace the automation fallback after it runs, before accepting or discarding the refreshed cache result.
                 if (traceRequestId != "")
                     _DebugTrace_ExplorerCtrlAdd("explorer_path_cached_automation_fallback"
                         , "elapsedMs=" . (A_TickCount - cachedAutomationStartTick)
@@ -23973,6 +24886,7 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
             }
 
             ; Accept only nonempty path text because an empty resolver result cannot prove the current Explorer location.
+            ; Refresh the cache and return only after one of the cached-object routes produced a nonempty path.
             if (cachedPath != "")
             {
                 ; Store the newly observed path so immediate subsequent polls can use the 10 ms throttle.
@@ -24024,6 +24938,7 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
             hwndReadElapsedMs += A_TickCount - shellWinHwndStartTick
 
             ; Skip COM windows hosted by another top-level HWND because they cannot describe this Explorer instance.
+            ; Skip shell windows owned by other HWNDs before comparing tabs or querying folder identity.
             if (shellWinHwnd != hwnd) {
                 enumerationResumeTick := A_TickCount
                 continue
@@ -24042,22 +24957,27 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
             shellBrowserQueryElapsedMs += A_TickCount - shellBrowserQueryStartTick
 
             ; When Explorer exposes tabs, require this COM entry's IOleWindow HWND to match the visible tab.
+            ; Check tab identity when a live active-tab handle exists, before accepting a shell-window candidate.
             if (activeTabHwnd) {
                 thisTabHwnd := 0
                 getTabHwndHr := -1
                 tabMatchStartTick := A_TickCount
                 try {
+                    ; Read a candidate tab HWND only after its browser interface was acquired.
                     if (shellBrowser)
                         getTabHwndHr := DllCall(NumGet(NumGet(shellBrowser + 0) + 3*A_PtrSize) , "Ptr", shellBrowser , "Ptr*", thisTabHwnd , "Int")
                 }
                 catch
                     thisTabHwnd := 0
+                ; Clear a failed tab lookup before comparing it with the host's active-tab identity.
                 if (getTabHwndHr < 0)
                     thisTabHwnd := 0
                 tabMatchElapsedMs += A_TickCount - tabMatchStartTick
 
                 ; Ignore inactive or unverifiable tabs because their folder identities may differ from the visible tab.
+                ; Reject a different-tab candidate before it can supply the active Explorer folder.
                 if (thisTabHwnd != activeTabHwnd) {
+                    ; Release that rejected candidate's browser interface before continuing collection enumeration.
                     if (shellBrowser)
                         ObjRelease(shellBrowser)
                     enumerationResumeTick := A_TickCount
@@ -24067,10 +24987,12 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
 
             ; Prefer the active shell view's current folder PIDL because it avoids Folder.Self.Path's variable delay.
             nativePathStartTick := A_TickCount
+            ; Prefer native folder identity when a browser interface exists before using automation path fallback.
             if (shellBrowser)
                 foundPath := _GetExplorerFolderIdentityFromShellBrowser(shellBrowser, nativePathFailureReason)
             else {
                 foundPath := ""
+                ; Supply the missing-browser failure reason only if no more specific native failure was recorded.
                 if (nativePathFailureReason = "")
                     nativePathFailureReason := "shell_browser_unavailable"
             }
@@ -24079,10 +25001,12 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
             pathReadElapsedMs += nativePathElapsedMs
 
             ; Release the queried interface after both tab matching and folder resolution have finished using it.
+            ; Release an acquired browser interface after its path attempt and before automation fallback.
             if (shellBrowser)
                 ObjRelease(shellBrowser)
 
             ; Preserve Folder.Self.Path only as the compatibility fallback for native shell-interface failures.
+            ; Try automation folder text only after the selected shell window's native lookup produced no path.
             if (foundPath = "") {
                 automationFallbackStartTick := A_TickCount
                 try
@@ -24107,6 +25031,7 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
         ; Discard the path after the same exception because returning a partial COM result could misreport navigation.
         foundPath := ""
     }
+    ; Trace the completed collection search before installing an observer or accepting its result.
     if (traceRequestId != "")
         _DebugTrace_ExplorerCtrlAdd("explorer_path_collection_scan"
             , "elapsedMs=" . (A_TickCount - collectionScanStartTick)
@@ -24128,9 +25053,11 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
     ; Keep the matched active-tab automation object alive as an event source.
     ; A matching filesystem NavigateComplete2 URL may satisfy a path-changing
     ; CabinetWClass request; every other case retains the native PIDL lookup.
+    ; Attach a navigation observer only after a matching shell window was found.
     if IsObject(foundWin) {
         observerStartTick := A_TickCount
         _EnsureExplorerNavigationObserver(foundWin, hwnd, activeTabHwnd)
+        ; Trace observer setup after it completes, before returning the discovered folder.
         if (traceRequestId != "")
             _DebugTrace_ExplorerCtrlAdd("explorer_path_observer_setup"
                 , "elapsedMs=" . (A_TickCount - observerStartTick)
@@ -24138,6 +25065,7 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
     }
 
     ; Use a nonempty folder identity immediately because no toolbar fallback is needed when either shell resolver succeeded.
+    ; Cache and return a nonempty shell path before attempting address-toolbar fallbacks.
     if (foundPath != "") {
         ; Cache the active tab, shell COM object, path, and timestamp so subsequent navigation polls avoid enumeration.
         cacheMap[hwnd] := { "activeTabHwnd": activeTabHwnd, "shellWin": foundWin, "lastPath": foundPath, "lastTick": A_TickCount }
@@ -24156,6 +25084,7 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
     ControlGet, toolbarHwnd1, Hwnd,, ToolbarWindow323, ahk_id %hwnd%
     primaryToolbarLookupElapsedMs := A_TickCount - primaryToolbarLookupStartTick
     primaryToolbarTextElapsedMs := 0
+    ; Read the primary address-toolbar text only after that control's HWND was found.
     if (toolbarHwnd1) {
         ; Read toolbar text with a 25 ms timeout so a hung Explorer UI thread cannot block navigation polling for long.
         primaryToolbarTextStartTick := A_TickCount
@@ -24166,12 +25095,14 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
     ; Try the alternate toolbar when the primary is empty or only reports its generic Address Band label.
     alternateToolbarLookupElapsedMs := 0
     alternateToolbarTextElapsedMs := 0
+    ; Try the alternate address toolbar only when primary text is absent or merely its generic label.
     if (dirText = "" || dirText = "Address Band") {
         ; Resolve the alternate address toolbar because Explorer layouts can expose the useful text under this ClassNN.
         alternateToolbarLookupStartTick := A_TickCount
         ControlGet, toolbarHwnd2, Hwnd,, ToolbarWindow324, ahk_id %hwnd%
         alternateToolbarLookupElapsedMs := A_TickCount - alternateToolbarLookupStartTick
         ; Read the alternate only when it exists because GetWindowTextTimeout requires a valid target HWND.
+        ; Read the alternate toolbar's text only after its handle lookup succeeds.
         if (toolbarHwnd2) {
             alternateToolbarTextStartTick := A_TickCount
             dirText := GetWindowTextTimeout(toolbarHwnd2, 25)
@@ -24180,6 +25111,7 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
     }
     ; Normalize the toolbar fallback so it can be compared with native, automation, and dialog folder identities.
     dirText := _NormalizeExplorerFolderIdentity(dirText)
+    ; Trace the final toolbar fallback after both toolbar opportunities have been considered.
     if (traceRequestId != "")
         _DebugTrace_ExplorerCtrlAdd("explorer_path_toolbar_fallback"
             , "primaryLookupMs=" . primaryToolbarLookupElapsedMs
@@ -24453,6 +25385,7 @@ MouseIsOverTaskbarBlank() {
 AreaLooksUniformFast(centerPosX, centerPosY, targetColor := "", sampleRadius := 2, tolerance := 18
     , sampleBoundsLeft := "", sampleBoundsTop := "", sampleBoundsRight := "", sampleBoundsBottom := "") {
     ; Fractional or negative radii cannot describe a safely addressable pixel square.
+    ; Reject an invalid radius before deriving a pixel-square size or allocating bitmap resources.
     if (sampleRadius < 0 || sampleRadius != Floor(sampleRadius)) {
         return False
     }
@@ -24466,6 +25399,7 @@ AreaLooksUniformFast(centerPosX, centerPosY, targetColor := "", sampleRadius := 
 
     ; A caller-supplied rectangle, such as the taskbar, fully defines the
     ; permitted sampling area.
+    ; Use complete caller bounds before considering a monitor-based fallback rectangle.
     if (sampleBoundsLeft != "" && sampleBoundsTop != "" && sampleBoundsRight != "" && sampleBoundsBottom != "") {
         sampleLeft   := sampleBoundsLeft
         sampleTop    := sampleBoundsTop
@@ -24485,6 +25419,7 @@ AreaLooksUniformFast(centerPosX, centerPosY, targetColor := "", sampleRadius := 
     sampleWidth  := sampleRight  - sampleLeft
     sampleHeight := sampleBottom - sampleTop
     ; A nearest-monitor fallback or stale caller bounds must not relocate an outside point.
+    ; Reject an outside point or an oversized sample before shifting the capture origin.
     if (sampleSize < 1 || sampleSize > sampleWidth || sampleSize > sampleHeight
      || centerPosX < sampleLeft || centerPosX >= sampleRight
      || centerPosY < sampleTop || centerPosY >= sampleBottom) {
@@ -24493,16 +25428,21 @@ AreaLooksUniformFast(centerPosX, centerPosY, targetColor := "", sampleRadius := 
 
     ; Move a top-edge taskbar capture farther into the taskbar so its border
     ; pixels do not reject an otherwise uniform blank taskbar area.
+    ; Move the taskbar sample away from its top border before clamping the full square to bounds.
     if (sampleBoundsTop != "" && initSamplePosY < (sampleTop + sampleSize))
         initSamplePosY := Min(sampleTop + sampleSize, sampleBottom - sampleSize)
 
+    ; Clamp an overflowing left edge before checking whether the right edge needs adjustment.
     if (initSamplePosX < sampleLeft)
         initSamplePosX := sampleLeft
+    ; Clamp right overflow only after the left-edge case did not apply.
     else if ((initSamplePosX + sampleSize) > sampleRight)
         initSamplePosX := sampleRight - sampleSize
 
+    ; Clamp an overflowing top edge before checking whether the bottom edge needs adjustment.
     if (initSamplePosY < sampleTop)
         initSamplePosY := sampleTop
+    ; Clamp bottom overflow only after the top-edge case did not apply.
     else if ((initSamplePosY + sampleSize) > sampleBottom)
         initSamplePosY := sampleBottom - sampleSize
 
@@ -24510,19 +25450,23 @@ AreaLooksUniformFast(centerPosX, centerPosY, targetColor := "", sampleRadius := 
     ; Each 32-bit pixel has four bytes, including the unused alpha byte.
     rowStride := sampleSize * 4
     pixelByteCount := rowStride * sampleSize
+    ; Validate the reference offset only when the color will come from the sampled pixels.
     if (targetColor = "") {
         referenceCol := centerPosX - initSamplePosX
         referenceRow := centerPosY - initSamplePosY
         ; Preserve the deliberate inward taskbar shift's interior-row reference.
+        ; Use the interior reference row for the deliberate inward shift before validating pixel coordinates.
         if (referenceRow < 0) {
             referenceRow := Floor(sampleSize / 2)
         }
+        ; Reject non-integral or out-of-square reference coordinates before calculating a byte offset.
         if (referenceCol < 0 || referenceCol >= sampleSize
          || referenceRow < 0 || referenceRow >= sampleSize
          || referenceCol != Floor(referenceCol) || referenceRow != Floor(referenceRow)) {
             return False
         }
         centerOffset := (referenceRow * rowStride) + (referenceCol * 4)
+        ; Validate all three reference-color bytes before allocating a buffer that will later be read.
         if (centerOffset < 0 || centerOffset + 2 >= pixelByteCount) {
             return False
         }
@@ -24530,11 +25474,13 @@ AreaLooksUniformFast(centerPosX, centerPosY, targetColor := "", sampleRadius := 
 
     ; Get a DC for the full screen.
     screenDc := DllCall("user32\GetDC", "Ptr", 0, "Ptr")
+    ; Stop if the screen drawing context is unavailable before creating dependent bitmap resources.
     if (!screenDc)
         return False
 
     ; Create a compatible memory DC.
     memoryDc := DllCall("gdi32\CreateCompatibleDC", "Ptr", screenDc, "Ptr")
+    ; Release the acquired screen context if memory-context creation fails before bitmap allocation.
     if (!memoryDc) {
         DllCall("user32\ReleaseDC", "Ptr", 0, "Ptr", screenDc)
         return False
@@ -24565,7 +25511,9 @@ AreaLooksUniformFast(centerPosX, centerPosY, targetColor := "", sampleRadius := 
         , "UInt", 0
         , "Ptr")
 
+    ; Clean up partial bitmap allocation before attempting to select or read its buffer.
     if (!dibBitmap || !pixelBuffer) {
+        ; Delete a partially created bitmap only if a handle exists, before releasing its device contexts.
         if (dibBitmap)
             DllCall("gdi32\DeleteObject", "Ptr", dibBitmap)
         DllCall("gdi32\DeleteDC", "Ptr", memoryDc)
@@ -24577,22 +25525,16 @@ AreaLooksUniformFast(centerPosX, centerPosY, targetColor := "", sampleRadius := 
 
     try {
         ; Copy the sample square from the screen into the memory bitmap.
-        copySucceeded := DllCall("gdi32\BitBlt"
-            , "Ptr", memoryDc
-            , "Int", 0
-            , "Int", 0
-            , "Int", sampleSize
-            , "Int", sampleSize
-            , "Ptr", screenDc
-            , "Int", initSamplePosX
-            , "Int", initSamplePosY
-            , "UInt", 0x00CC0020) ; SRCCOPY
+        copySucceeded := _CopyScreenSquareToBitmap(screenDc, memoryDc
+            , initSamplePosX, initSamplePosY, sampleSize)
 
+        ; Reject a failed screen copy before treating any buffer bytes as valid captured pixels.
         if (!copySucceeded) {
             return False
         }
 
         ; Reference coordinates and byte bounds were checked before bitmap allocation.
+        ; Read the validated reference pixel only after capture succeeds when no explicit color was supplied.
         if (targetColor = "") {
             targetBlue   := NumGet(pixelBuffer + 0, centerOffset + 0, "UChar")
             targetGreen  := NumGet(pixelBuffer + 0, centerOffset + 1, "UChar")
@@ -24614,6 +25556,7 @@ AreaLooksUniformFast(centerPosX, centerPosY, targetColor := "", sampleRadius := 
                 colIdx      := A_Index - 1
                 pixelOffset := (rowIdx * rowStride) + (colIdx * 4)
                 ; Cover all three channel reads, including the final red-channel byte.
+                ; Check the full RGB byte range immediately before dereferencing each sampled pixel.
                 if (rowIdx < 0 || rowIdx >= sampleSize || colIdx < 0 || colIdx >= sampleSize
                  || pixelOffset < 0 || pixelOffset + 2 >= pixelByteCount) {
                     return False
@@ -24623,6 +25566,7 @@ AreaLooksUniformFast(centerPosX, centerPosY, targetColor := "", sampleRadius := 
                 greenValue  := NumGet(pixelBuffer + 0, pixelOffset + 1, "UChar")
                 redValue    := NumGet(pixelBuffer + 0, pixelOffset + 2, "UChar")
 
+                ; Stop at the first pixel outside color tolerance, after safely reading its three channels.
                 if (Abs(redValue - targetRed) > tolerance
                  || Abs(greenValue - targetGreen) > tolerance
                  || Abs(blueValue - targetBlue) > tolerance) {
@@ -24978,6 +25922,7 @@ DrawWindowTitlePopup(hwnd, vtext := "", pathToExe := "", centerOnWin := False) {
     iconSize      := 48
     textWidthPad  := 12
 
+    ; Skip popup work once neither Alt nor Esc is held, before preparing the GUI.
     If (!GetKeyState("LAlt", "P") && !GetKeyState("Esc","P"))
         Return
     ; Popup creation can take long enough for the next Tab/` press to arrive before the
@@ -24989,17 +25934,21 @@ DrawWindowTitlePopup(hwnd, vtext := "", pathToExe := "", centerOnWin := False) {
 
     EnsureWindowTitlePopupGui()
 
+    ; Truncate an oversized title before measuring text and calculating the popup layout.
     if (StrLen(vtext) > 60) {
         vtext := SubStr(vtext, 1, 60) . "..."
     }
 
+    ; Recheck held Alt/Esc after GUI setup before resolving an icon or measuring content.
     If (!GetKeyState("LAlt", "P") && !GetKeyState("Esc","P"))
         Return
     ; Popup creation can take long enough for the next Tab/` press to arrive before the
     ; Cycle()/CycleAppWindows() loop reaches its next KeyWait. Latch that press here.
     bufferedCycleAdvance := (bufferedCycleAdvance || (hitTAB && GetKeyState("Tab","P")) || (hitTilde && GetKeyState("`","P")))
 
+    ; Resolve an icon only when an executable path exists, before choosing icon-and-text versus text-only layout.
     if (pathToExe) {
+        ; Use the shell icon for ApplicationFrameHost before trying the executable's own icon.
         If InStr(pathToExe, "ApplicationFrameHost", False) {
             ; *Icon3 *w48 *h48 C:\Windows\System32\SHELL32.dll tells the Picture control to load icon resource 3 from SHELL32.dll and display it at 48x4
             iconSpec := "*Icon3 *w48 *h48 " . A_WinDir . "\System32\SHELL32.dll"
@@ -25022,12 +25971,15 @@ DrawWindowTitlePopup(hwnd, vtext := "", pathToExe := "", centerOnWin := False) {
     ; exact font metrics of this live control instead of estimating width.
     GuiControlGet, textHwnd, WindowTitle:Hwnd, WindowTitleText
     _MeasureWindowTitlePopupTextSize(textHwnd, vtext, textWidth, textHeight)
+    ; Apply a minimum text width after measurement before padding and sizing the popup.
     if (textWidth < 24)
         textWidth  := 24
+    ; Apply a minimum text height after measurement before vertical alignment and popup sizing.
     if (textHeight < 24)
         textHeight := 24
     textWidth += textWidthPad
 
+    ; Choose icon-and-text geometry only after a usable icon specification was produced.
     if (iconSpec != "") {
         ; Outer GUI: WindowTitle
         ; popupWidth = leftPad + icon + gap + textWidth + rightPad
@@ -25078,12 +26030,14 @@ DrawWindowTitlePopup(hwnd, vtext := "", pathToExe := "", centerOnWin := False) {
     ; immediately before the popup window itself is shown.
     GuiControl, WindowTitle:MoveDraw, WindowTitleText, % "x" textX " y" textY " w" textWidth " h" textHeight
 
+    ; Recheck held Alt/Esc after control layout before placing and showing the popup.
     If (!GetKeyState("LAlt", "P") && !GetKeyState("Esc","P"))
         Return
     ; Popup creation can take long enough for the next Tab/` press to arrive before the
     ; Cycle()/CycleAppWindows() loop reaches its next KeyWait. Latch that press here.
     bufferedCycleAdvance := (bufferedCycleAdvance || (hitTAB && GetKeyState("Tab","P")) || (hitTilde && GetKeyState("`","P")))
 
+    ; Center on the target window only when requested, before using the default screen-centered placement.
     if (centerOnWin) {
         WinGetPos, targetX, targetY, targetWidth, targetHeight, ahk_id %hwnd%
         drawX := Round(targetX + (targetWidth / 2) - (popupWidth / 2))
@@ -25102,6 +26056,7 @@ DrawWindowTitlePopup(hwnd, vtext := "", pathToExe := "", centerOnWin := False) {
     WinSetZOrderNoActivate(WindowTitleID, HWND_TOPMOST, SWP_SHOWWINDOW)
     WinSet, Transparent, 1, ahk_id %WindowTitleID%
 
+    ; Recheck held Alt/Esc after showing the nearly transparent popup before its final opacity/topmost update.
     If (!GetKeyState("LAlt", "P") && !GetKeyState("Esc","P"))
         Return
     ; Popup creation can take long enough for the next Tab/` press to arrive before the
@@ -25383,11 +26338,13 @@ SafeUIA_GetElementSnapshot(el, fields := "", ByRef readSucceeded := False) {
         , name: ""
         , nativeHwnd: 0 }
 
+    ; Return the default snapshot for a missing element before any UIA property access can run.
     if !IsObject(el) {
         readSucceeded := False
         return info
     }
 
+    ; Read a requested automation identifier only after the element-object guard has passed.
     if InStr(fieldList, "|autoId|") {
         try
             info.autoId := el.AutomationId
@@ -25396,6 +26353,7 @@ SafeUIA_GetElementSnapshot(el, fields := "", ByRef readSucceeded := False) {
             readSucceeded := False
         }
     }
+    ; Read the requested class name independently, so another optional property's failure does not discard it.
     if InStr(fieldList, "|className|") {
         try
             info.className := el.CurrentClassName
@@ -25404,6 +26362,7 @@ SafeUIA_GetElementSnapshot(el, fields := "", ByRef readSucceeded := False) {
             readSucceeded := False
         }
     }
+    ; Read the requested control type independently before later optional property queries.
     if InStr(fieldList, "|controlType|") {
         try
             info.controlType := el.CurrentControlType
@@ -25412,6 +26371,7 @@ SafeUIA_GetElementSnapshot(el, fields := "", ByRef readSucceeded := False) {
             readSucceeded := False
         }
     }
+    ; Read enabled state only when requested, retaining earlier fields if this property fails.
     if InStr(fieldList, "|isEnabled|") {
         try
             info.isEnabled := el.CurrentIsEnabled
@@ -25420,6 +26380,7 @@ SafeUIA_GetElementSnapshot(el, fields := "", ByRef readSucceeded := False) {
             readSucceeded := False
         }
     }
+    ; Read the requested localized type independently after collecting the preceding optional fields.
     if InStr(fieldList, "|localizedType|") {
         try
             info.localizedType := el.CurrentLocalizedControlType
@@ -25428,6 +26389,7 @@ SafeUIA_GetElementSnapshot(el, fields := "", ByRef readSucceeded := False) {
             readSucceeded := False
         }
     }
+    ; Read the requested display name without discarding other fields when a property is unavailable.
     if InStr(fieldList, "|name|") {
         try
             info.name := el.CurrentName
@@ -25436,6 +26398,7 @@ SafeUIA_GetElementSnapshot(el, fields := "", ByRef readSucceeded := False) {
             readSucceeded := False
         }
     }
+    ; Read the requested native handle last, preserving the partial snapshot if this final property fails.
     if InStr(fieldList, "|nativeHwnd|") {
         try
             info.nativeHwnd := el.CurrentNativeWindowHandle
