@@ -69,6 +69,21 @@ Global g_MonitorsByDisplayNumber           := []
 ; Normalized display number of the primary monitor.
 Global g_PrimaryDisplayNumber              := 0
 
+; Copy a screen square into the bitmap already selected into the memory device context.
+; The caller owns both device contexts and the bitmap; return only copy success.
+_CopyScreenSquareToBitmap(screenDc, memoryDc, sampleX, sampleY, sampleSize) {
+    return !!DllCall("gdi32\BitBlt"
+        , "Ptr", memoryDc
+        , "Int", 0
+        , "Int", 0
+        , "Int", sampleSize
+        , "Int", sampleSize
+        , "Ptr", screenDc
+        , "Int", sampleX
+        , "Int", sampleY
+        , "UInt", 0x00CC0020) ; SRCCOPY
+}
+
 ; Cached monitor records and common monitor/display lookups. Resize-specific
 ; helpers, such as GetMonitorRectsForWindow(), remain with their resize logic.
 ;------------------------------------------------------------------------------
