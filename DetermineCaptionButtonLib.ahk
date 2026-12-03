@@ -19,7 +19,7 @@
 ; ============================================================================
 
 ; Module handle retained so Acc_Shutdown() can release the oleacc.dll reference loaded by Acc_Init().
-Global Acc_ModuleHandle := 0
+Global Acc_ModuleHandle                    := 0
 
 ; +----------------------------------------------------------------------------+
 ; | Virtual Desktop DLL Bindings                                               |
@@ -27,116 +27,181 @@ Global Acc_ModuleHandle := 0
 ; | used by the virtual-desktop helpers.                                       |
 ; +----------------------------------------------------------------------------+
 ; DLL filename used to construct k_dllPath.
-Global k_VDA_DllName := "VirtualDesktopAccessor_Win11.dll"
+Global k_VDA_DllName                       := "VirtualDesktopAccessor_Win11.dll"
 
 ; Full path of the VirtualDesktopAccessor DLL beside the script or executable.
 ; This remains after k_VDA_DllName because it derives its value from that name.
-Global k_dllPath := A_ScriptDir . "\" . k_VDA_DllName
+Global k_dllPath                           := A_ScriptDir . "\" . k_VDA_DllName
 
 ; Export pointer used to read the current virtual desktop number.
-Global GetCurrentDesktopNumberProc := 0
+Global GetCurrentDesktopNumberProc         := 0
 
 ; Export pointer used to read the virtual desktop count.
-Global GetDesktopCountProc := 0
+Global GetDesktopCountProc                 := 0
 
 ; Loaded VirtualDesktopAccessor module handle used to resolve exports.
-Global hVirtualDesktopAccessor := 0
+Global hVirtualDesktopAccessor             := 0
 
 ; Export pointer used to test whether a window is pinned across desktops.
-Global IsPinnedWindowProc := 0
+Global IsPinnedWindowProc                  := 0
 
 ; Export pointer used to test whether a window is on the current desktop.
 Global IsWindowOnCurrentVirtualDesktopProc := 0
 
 ; Export pointer used to test whether a window belongs to a desktop number.
-Global IsWindowOnDesktopNumberProc := 0
+Global IsWindowOnDesktopNumberProc         := 0
 
 ; Export pointer used to move a window to a desktop number.
-Global MoveWindowToDesktopNumberProc := 0
+Global MoveWindowToDesktopNumberProc       := 0
 
 ; Cached height of the current monitor for display-aware callers.
-Global currMonHeight := 0
+Global currMonHeight                       := 0
 
 ; Cached width of the current monitor for display-aware callers.
-Global currMonWidth := 0
+Global currMonWidth                        := 0
 
-; Number of monitor records collected at startup.
-Global g_MonitorCount := 0
+; Number of records in the last successfully published monitor snapshot.
+Global g_MonitorCount                      := 0
 
 ; Monitor records indexed by the normalized Windows display number.
-Global g_MonitorsByDisplayNumber := []
+Global g_MonitorsByDisplayNumber           := []
 
 ; Normalized display number of the primary monitor.
-Global g_PrimaryDisplayNumber := 0
+Global g_PrimaryDisplayNumber              := 0
 
 ; Cached monitor records and common monitor/display lookups. Resize-specific
 ; helpers, such as GetMonitorRectsForWindow(), remain with their resize logic.
 ;------------------------------------------------------------------------------
-; Build startup monitor and work-area records with the primary monitor at display #1.
-BuildMonitorDimensions() {
+; Format one monitor snapshot only when the caller requested lookup diagnostics.
+_FormatMonitorCacheSnapshot(monitors) {
+    if (!IsObject(monitors)) {
+        return "invalid"
+    }
+    details := ""
+    for displayNumber, monitorInfo in monitors {
+        details .= (details = "" ? "" : ";")
+            . "display=" . displayNumber . ",name=" . monitorInfo.monitorName
+            . ",handle=" . monitorInfo.monitorHandle
+            . ",full=" . monitorInfo.fullArea.left . "," . monitorInfo.fullArea.top
+            . "," . monitorInfo.fullArea.right . "," . monitorInfo.fullArea.bottom
+            . ",work=" . monitorInfo.workArea.left . "," . monitorInfo.workArea.top
+            . "," . monitorInfo.workArea.right . "," . monitorInfo.workArea.bottom
+    }
+    return details
+}
+
+; Publish validated startup or recovery records with the primary monitor at display #1.
+BuildMonitorDimensions(ByRef failureReason := "", ByRef freshMonitors := "") {
     global g_MonitorCount
     global g_MonitorsByDisplayNumber, g_PrimaryDisplayNumber
+    ; Prevent a callback from starting another enumeration before this one completes.
+    static refreshInProgress := False
 
-    SysGet, primarySysGetNumber, MonitorPrimary
-    SysGet, monitorCount, MonitorCount
-    monitorsByDisplayNumber := []
-    primaryDisplayNumber    := 0
-
-    Loop, %monitorCount% {
-        sysGetNumber := A_Index
-        SysGet, fullArea, Monitor, %sysGetNumber%
-        SysGet, monitorName, MonitorName, %sysGetNumber%
-        SysGet, workArea, MonitorWorkArea, %sysGetNumber%
-
-        ; Reserve cache key #1 for the primary monitor. Shift any earlier SysGet
-        ; monitor number forward so secondary cache keys remain unique and ordered.
-        if (sysGetNumber = primarySysGetNumber)
-            displayNumber := 1
-        else if (sysGetNumber < primarySysGetNumber)
-            displayNumber := sysGetNumber + 1
-        else
-            displayNumber := sysGetNumber
-
-        ; Cache the native monitor handle with the geometry so window-to-monitor
-        ; lookups can compare handles without rebuilding every monitor RECT.
-        VarSetCapacity(monitorRect, 16, 0)
-        ; Store the monitor's left edge in RECT.left so MonitorFromRect identifies this monitor.
-        NumPut(fullAreaLeft,   monitorRect, 0,  "Int")
-        ; Store the monitor's top edge in RECT.top so MonitorFromRect identifies this monitor.
-        NumPut(fullAreaTop,    monitorRect, 4,  "Int")
-        ; Store the monitor's right edge in RECT.right so MonitorFromRect identifies this monitor.
-        NumPut(fullAreaRight,  monitorRect, 8,  "Int")
-        ; Store the monitor's bottom edge in RECT.bottom so MonitorFromRect identifies this monitor.
-        NumPut(fullAreaBottom, monitorRect, 12, "Int")
-        monitorHandle := DllCall("MonitorFromRect", "Ptr", &monitorRect, "UInt", 2, "Ptr")
-
-        ; Create the monitor object described beside g_MonitorsByDisplayNumber.
-        monitorInfo := { displayNumber: displayNumber
-                        , fullArea: { bottom: fullAreaBottom
-                                    , height: fullAreaBottom - fullAreaTop
-                                    , left: fullAreaLeft
-                                    , right: fullAreaRight
-                                    , top: fullAreaTop
-                                    , width: fullAreaRight - fullAreaLeft }
-                        , isPrimary: (sysGetNumber = primarySysGetNumber)
-                        , monitorHandle: monitorHandle
-                        , monitorName: monitorName
-                        , sysGetNumber: sysGetNumber
-                        , workArea: { bottom: workAreaBottom
-                                    , height: workAreaBottom - workAreaTop
-                                    , left: workAreaLeft
-                                    , right: workAreaRight
-                                    , top: workAreaTop
-                                    , width: workAreaRight - workAreaLeft } }
-        monitorsByDisplayNumber[displayNumber] := monitorInfo
-
-        if (sysGetNumber = primarySysGetNumber)
-            primaryDisplayNumber := displayNumber
+    failureReason := ""
+    freshMonitors := ""
+    priorCritical := A_IsCritical
+    Critical, On
+    if (refreshInProgress) {
+        Critical, %priorCritical%
+        failureReason := "refresh_in_progress"
+        return False
     }
+    refreshInProgress := True
+    Critical, %priorCritical%
+    try {
+        SysGet, primarySysGetNumber, MonitorPrimary
+        SysGet, monitorCount, MonitorCount
+        monitorsByDisplayNumber := []
+        freshMonitors := monitorsByDisplayNumber
+        seenHandles := {}
+        primaryDisplayNumber    := 0
+        if (monitorCount < 1 || primarySysGetNumber < 1 || primarySysGetNumber > monitorCount) {
+            failureReason := "invalid_monitor_count_or_primary"
+            return False
+        }
 
-    g_MonitorCount              := monitorCount
-    g_MonitorsByDisplayNumber   := monitorsByDisplayNumber
-    g_PrimaryDisplayNumber      := primaryDisplayNumber
+        Loop, %monitorCount% {
+            sysGetNumber := A_Index
+            SysGet, fullArea, Monitor, %sysGetNumber%
+            SysGet, monitorName, MonitorName, %sysGetNumber%
+            SysGet, workArea, MonitorWorkArea, %sysGetNumber%
+            if (monitorName = "" || fullAreaRight <= fullAreaLeft || fullAreaBottom <= fullAreaTop
+             || workAreaRight <= workAreaLeft || workAreaBottom <= workAreaTop
+             || workAreaLeft < fullAreaLeft || workAreaTop < fullAreaTop
+             || workAreaRight > fullAreaRight || workAreaBottom > fullAreaBottom) {
+                failureReason := "invalid_monitor_record_" . sysGetNumber
+                return False
+            }
+
+            ; Reserve cache key #1 for the primary monitor. Shift any earlier SysGet
+            ; monitor number forward so secondary cache keys remain unique and ordered.
+            if (sysGetNumber = primarySysGetNumber)
+                displayNumber := 1
+            else if (sysGetNumber < primarySysGetNumber)
+                displayNumber := sysGetNumber + 1
+            else
+                displayNumber := sysGetNumber
+
+            ; Cache the native monitor handle with the geometry so window-to-monitor
+            ; lookups can compare handles without rebuilding every monitor RECT.
+            VarSetCapacity(monitorRect, 16, 0)
+            ; Store the monitor's left edge in RECT.left so MonitorFromRect identifies this monitor.
+            NumPut(fullAreaLeft,   monitorRect, 0,  "Int")
+            ; Store the monitor's top edge in RECT.top so MonitorFromRect identifies this monitor.
+            NumPut(fullAreaTop,    monitorRect, 4,  "Int")
+            ; Store the monitor's right edge in RECT.right so MonitorFromRect identifies this monitor.
+            NumPut(fullAreaRight,  monitorRect, 8,  "Int")
+            ; Store the monitor's bottom edge in RECT.bottom so MonitorFromRect identifies this monitor.
+            NumPut(fullAreaBottom, monitorRect, 12, "Int")
+            monitorHandle := DllCall("MonitorFromRect", "Ptr", &monitorRect, "UInt", 2, "Ptr")
+            if (!monitorHandle || seenHandles.HasKey(monitorHandle)) {
+                failureReason := "invalid_or_duplicate_monitor_handle_" . sysGetNumber
+                return False
+            }
+            seenHandles[monitorHandle] := True
+
+            ; Create the monitor object described beside g_MonitorsByDisplayNumber.
+            monitorInfo := { displayNumber: displayNumber
+                            , fullArea: { bottom: fullAreaBottom
+                                        , height: fullAreaBottom - fullAreaTop
+                                        , left: fullAreaLeft
+                                        , right: fullAreaRight
+                                        , top: fullAreaTop
+                                        , width: fullAreaRight - fullAreaLeft }
+                            , isPrimary: (sysGetNumber = primarySysGetNumber)
+                            , monitorHandle: monitorHandle
+                            , monitorName: monitorName
+                            , sysGetNumber: sysGetNumber
+                            , workArea: { bottom: workAreaBottom
+                                        , height: workAreaBottom - workAreaTop
+                                        , left: workAreaLeft
+                                        , right: workAreaRight
+                                        , top: workAreaTop
+                                        , width: workAreaRight - workAreaLeft } }
+            monitorsByDisplayNumber[displayNumber] := monitorInfo
+
+            if (sysGetNumber = primarySysGetNumber)
+                primaryDisplayNumber := displayNumber
+        }
+
+        if (monitorsByDisplayNumber.Count() != monitorCount || primaryDisplayNumber != 1) {
+            failureReason := "incomplete_monitor_snapshot"
+            return False
+        }
+        ; Keep all published metadata consistent while permitting native enumeration to be interrupted.
+        priorCritical := A_IsCritical
+        Critical, On
+        g_MonitorCount              := monitorCount
+        g_MonitorsByDisplayNumber   := monitorsByDisplayNumber
+        g_PrimaryDisplayNumber      := primaryDisplayNumber
+        Critical, %priorCritical%
+        return True
+    } catch {
+        failureReason := "monitor_enumeration_exception"
+        return False
+    } finally {
+        refreshInProgress := False
+    }
 }
 
 ; Return the cached monitor record for a display number whose primary monitor is #1.
@@ -203,17 +268,18 @@ GetMonitorRectangleByDisplayNumber(displayNumber, useWorkArea, ByRef left, ByRef
 ; Read screen-space mouse coordinates and optional window/control outputs by reference.
 ; Match MouseGetPos's output order and restore the caller's mode even on an error.
 ; Request window/control lookup only when the caller supplied those output variables.
-_GetScreenMousePos(ByRef mouseX := "", ByRef mouseY := "", ByRef windowHwnd := "", ByRef controlName := "") {
+_GetScreenMousePos(ByRef mouseX := "", ByRef mouseY := "", ByRef windowHwnd := "", ByRef controlName := "", mouseGetPosOptions := 0) {
     local priorCoordModeMouse := A_CoordModeMouse
+    ; Optional MouseGetPos flags retain callers that need a control HWND instead of ClassNN.
 
     try {
         CoordMode, Mouse, Screen
         if (IsByRef(controlName))
-            MouseGetPos, mouseX, mouseY, windowHwnd, controlName
+            MouseGetPos, mouseX, mouseY, windowHwnd, controlName, %mouseGetPosOptions%
         else if (IsByRef(windowHwnd))
-            MouseGetPos, mouseX, mouseY, windowHwnd
+            MouseGetPos, mouseX, mouseY, windowHwnd,, %mouseGetPosOptions%
         else
-            MouseGetPos, mouseX, mouseY
+            MouseGetPos, mouseX, mouseY,,, %mouseGetPosOptions%
     } finally {
         CoordMode, Mouse, %priorCoordModeMouse%
     }
@@ -1272,96 +1338,81 @@ GetMouseDisplayNumber(buffer := 0)
     return 0
 }
 
-; Return the cached display number for a window's current or restored monitor.
-; Optional ByRef details report the original lookup result without repeating native calls.
+; Return the cached display number using the current or pre-minimize monitor selected by Windows.
+; Optional ByRef details compare old/fresh records and report the one cache-miss retry.
 GetWindowDisplayNumber(windowHwnd, ByRef lookupDetails := "") {
     global g_MonitorsByDisplayNumber
     static monitorDefaultToNearest := 2  ; MONITOR_DEFAULTTONEAREST
-    static windowPlacementSize := 44
-    static swShowMinimized := 2
 
     captureDetails := IsByRef(lookupDetails)
-    if (captureDetails)
+    if (captureDetails) {
         lookupDetails := ""
-
-    if !windowHwnd {
-        if (captureDetails)
-            lookupDetails := "lookup=invalid_window"
-        return 0
     }
+    recoveryTrace := ""
 
-    VarSetCapacity(windowPlacement, windowPlacementSize, 0)
-    ; Set WINDOWPLACEMENT.length so GetWindowPlacement accepts the caller-provided structure.
-    NumPut(windowPlacementSize, windowPlacement, 0, "UInt")
-
-    if !DllCall("GetWindowPlacement", "Ptr", windowHwnd, "Ptr", &windowPlacement) {
-        if (captureDetails)
-            lookupDetails := "lookup=api_failed api=GetWindowPlacement lastError=" . A_LastError . " dllError=" . ErrorLevel
-        return 0
-    }
-
-    showCmd := NumGet(windowPlacement, 8, "UInt")
-
-    VarSetCapacity(targetRect, 16, 0)
-
-    if (showCmd = swShowMinimized) {
-        ; Use restored position for minimized windows.
-        windowLeft   := NumGet(windowPlacement, 28, "Int")
-        windowTop    := NumGet(windowPlacement, 32, "Int")
-        windowRight  := NumGet(windowPlacement, 36, "Int")
-        windowBottom := NumGet(windowPlacement, 40, "Int")
-
-        ; Store the restored window's left edge in RECT.left for the caller's target bounds.
-        NumPut(windowLeft,   targetRect, 0,  "Int")
-        ; Store the restored window's top edge in RECT.top for the caller's target bounds.
-        NumPut(windowTop,    targetRect, 4,  "Int")
-        ; Store the restored window's right edge in RECT.right for the caller's target bounds.
-        NumPut(windowRight,  targetRect, 8,  "Int")
-        ; Store the restored window's bottom edge in RECT.bottom for the caller's target bounds.
-        NumPut(windowBottom, targetRect, 12, "Int")
-    } else {
-        ; Use actual current rect for normal/maximized windows.
-        if !DllCall("GetWindowRect", "Ptr", windowHwnd, "Ptr", &targetRect) {
+    Loop, 2 {
+        isRecoveryAttempt := (A_Index = 2)
+        if (!windowHwnd || !DllCall("user32\IsWindow", "Ptr", windowHwnd, "Int")) {
             if (captureDetails)
-                lookupDetails := "lookup=api_failed api=GetWindowRect lastError=" . A_LastError . " dllError=" . ErrorLevel
+                lookupDetails := recoveryTrace . "lookup=invalid_window"
             return 0
         }
-    }
 
-    targetMonitorHandle := DllCall("MonitorFromRect", "Ptr", &targetRect, "UInt", monitorDefaultToNearest, "Ptr")
-    if !targetMonitorHandle {
-        ; MonitorFromRect does not document a meaningful GetLastError value.
-        if (captureDetails)
-            lookupDetails := "lookup=api_failed api=MonitorFromRect dllError=" . ErrorLevel
-        return 0
-    }
-
-    if (captureDetails)
-        lookupContext := " monitorHandle=" . targetMonitorHandle . " showCmd=" . showCmd
-            . " targetRect=" . NumGet(targetRect, 0, "Int") . "," . NumGet(targetRect, 4, "Int")
-            . "," . NumGet(targetRect, 8, "Int") . "," . NumGet(targetRect, 12, "Int")
-
-    for displayNumber, monitorInfo in g_MonitorsByDisplayNumber {
-        if (monitorInfo.monitorHandle = targetMonitorHandle) {
-            if (captureDetails)
-                lookupDetails := "lookup=matched" . lookupContext
-            return displayNumber
+        ; Windows resolves normal/maximized windows and the last rectangle before minimization.
+        ; Keep nearest-monitor behavior for windows outside all current monitor rectangles.
+        targetMonitorHandle := DllCall("user32\MonitorFromWindow"
+            , "Ptr", windowHwnd, "UInt", monitorDefaultToNearest, "Ptr")
+        if (!targetMonitorHandle) {
+            ; MonitorFromWindow has no documented GetLastError contract.
+            if (captureDetails) {
+                lookupDetails := recoveryTrace . "lookup=api_failed api=MonitorFromWindow dllError=" . ErrorLevel
+            }
+            return 0
         }
-    }
 
-    if (captureDetails) {
-        cachedCount := 0
-        cachedMonitors := ""
-        for cachedDisplayNumber, cachedMonitorInfo in g_MonitorsByDisplayNumber {
-            cachedCount += 1
-            cachedMonitors .= (cachedMonitors = "" ? "" : ";")
-                . "display=" . cachedDisplayNumber . ",handle=" . cachedMonitorInfo.monitorHandle
-                . ",rect=" . cachedMonitorInfo.fullArea.left . "," . cachedMonitorInfo.fullArea.top
-                . "," . cachedMonitorInfo.fullArea.right . "," . cachedMonitorInfo.fullArea.bottom
+        if (captureDetails) {
+            lookupContext := " monitorHandle=" . targetMonitorHandle . " monitorApi=MonitorFromWindow"
         }
-        lookupDetails := "lookup=cache_miss" . lookupContext
-            . " cacheIsObject=" . IsObject(g_MonitorsByDisplayNumber) . " cachedCount=" . cachedCount
-            . " cachedMonitors=[" . cachedMonitors . "]"
+        for displayNumber, monitorInfo in g_MonitorsByDisplayNumber {
+            if (monitorInfo.monitorHandle = targetMonitorHandle) {
+                if (captureDetails) {
+                    lookupDetails := recoveryTrace . "lookup="
+                        . (isRecoveryAttempt ? "cache_recovered" : "matched") . lookupContext
+                }
+                return displayNumber
+            }
+        }
+        if (isRecoveryAttempt) {
+            if (captureDetails) {
+                lookupDetails := recoveryTrace . "lookup=cache_miss_after_refresh" . lookupContext
+            }
+            return 0
+        }
+
+        ; Preserve the exact cache involved in the miss without copying its records.
+        if (captureDetails) {
+            cachedSnapshot := g_MonitorsByDisplayNumber
+            cachedTrace := _FormatMonitorCacheSnapshot(cachedSnapshot)
+            initialLookupContext := lookupContext
+        }
+        refreshSucceeded := BuildMonitorDimensions(refreshFailure, freshMonitors)
+        if (captureDetails) {
+            freshTrace := _FormatMonitorCacheSnapshot(freshMonitors)
+            recoveryTrace := "recoveryAttempt=1 initialLookup=cache_miss initial=[" . initialLookupContext
+                . "] refreshSucceeded=" . refreshSucceeded . " refreshReason=[" . refreshFailure . "]"
+                . " cacheChanged=" . (IsObject(freshMonitors) ? !(cachedTrace == freshTrace) : "unavailable")
+                . " cachedCount=" . (IsObject(cachedSnapshot) ? cachedSnapshot.Count() : 0)
+                . " cachedMonitors=[" . cachedTrace . "]"
+                . " freshCount=" . (IsObject(freshMonitors) ? freshMonitors.Count() : 0)
+                . " freshMonitors=[" . freshTrace . "] "
+        }
+        if (!refreshSucceeded) {
+            if (captureDetails) {
+                lookupDetails := recoveryTrace . "lookup=cache_refresh_failed"
+            }
+            return 0
+        }
+        ; The second pass reacquires the window's live handle before matching again.
     }
     return 0
 }
@@ -1747,9 +1798,7 @@ IsWindowOnDisplayNumber(thisWindowHwnd, targetDisplayNumber := 0) {
     if (targetDisplayNumber < 1)
         Return False
 
-    ; Minimized windows do not have a meaningful current on-screen rect, so use
-    ; their restored placement monitor instead of claiming they belong to every
-    ; monitor.
+    ; Let Windows assign minimized windows to their pre-minimize monitor.
     If (state == -1)
         Return (GetWindowDisplayNumber(thisWindowHwnd) = targetDisplayNumber)
 
@@ -1764,7 +1813,35 @@ IsWindowOnDisplayNumber(thisWindowHwnd, targetDisplayNumber := 0) {
     ; All operands and the result are local; this calculation needs no Critical
     ; toggle, so the caller's interruption mode and batching setting stay intact.
     ; https://math.stackexchange.com/questions/2449221/calculating-percentage-of-overlap-between-two-rectangles
-    overlapRatio := ((max(X, monitorLeft) - min(X+W, monitorRight)) * (max(Y, monitorTop) - min(Y+H, monitorBottom))) / (W * H)
+    /*
+    Cropped view of the monitor's bottom-right corner (not to scale).
+    Illustrative monitor bounds: (0,0)-(1920,1200).
+    Illustrative window: X=1860, Y=1120, W=100, H=100 pixels.
+
+                             monitorRight = 1920
+                                       |
+    Window left = 1860                 |    Window right = 1960
+                    |                  |            |
+    Y = 1120        +------------------+------------+
+                    |##################|............| ^
+                    |##################|............| | 80 px
+                    |##################|............| v
+    Monitor bottom  |##################|............|
+    1200 -----------+------------------+            |
+                    |...............................| 20 px
+    Y + H = 1220    +-------------------------------+
+                    <------60 px------><---40 px---->
+
+    # = window area INSIDE the monitor
+    . = window area OUTSIDE the monitor
+
+    Shared width:  Min(1960,1920) - Max(1860,0) = 60 pixels.
+    Shared height: Min(1220,1200) - Max(1120,0) = 80 pixels.
+    Shared area / window area = (60*80)/(100*100) = 0.48 -> False.
+    Clamp each shared length to zero so separated rectangles cannot count gaps as area.
+    */
+    overlapRatio := (Max(0, Min(X + W, monitorRight) - Max(X, monitorLeft))
+        * Max(0, Min(Y + H, monitorBottom) - Max(Y, monitorTop))) / (W * H)
     Return (overlapRatio > 0.50)
 }
 

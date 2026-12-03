@@ -884,6 +884,9 @@ Global k_debugTraceDesktopIconFadeFile                       := A_ScriptDir . "\
 ; it then records request_superseded for that prior request, so its unfinished work
 ; is explicitly documented
 Global debugTraceExplorerCtrlAddRequestOpen                  := False
+; Opt-in fresh Explorer folder/tab snapshots; requires the main CtrlAdd trace too.
+; These COM reads run before target validation and after input cleanup, with keys unblocked.
+Global k_debugTraceExplorerCtrlAddContextEnabled             := False
 ; Enables the detailed Explorer/file-dialog CtrlAdd timing trace.
 Global k_debugTraceExplorerCtrlAddEnabled                    := True
 ; Persistent trace location beside this script so it is easy to find.
@@ -4616,6 +4619,9 @@ ForceRedrawWindow(hwnd) {
     ; Thread, NoTimers, True
     SetTimer, WatchMButtonOverrideState, 25
 
+    ; Keep the press-time origin and every later drag sample in screen coordinates.
+    ; Title-bar probes must not switch coordinate systems after the origin is captured.
+    CoordMode, Mouse, Screen
     MouseGetPos, mx0, my0, mButtonTargetHwnd, mButtonTargetCtrlNN, 2
     checkClickMx            := mx0
     checkClickMy            := my0
@@ -7478,8 +7484,8 @@ CycleAppWindows(activeProcessName, activeClass) {
 
     ; Build three explicit cycle phases:
     ; 1) visible sibling windows on the current monitor
-    ; 2) minimized sibling windows whose restored monitor is the current monitor
-    ; 3) minimized sibling windows whose restored monitor is another monitor
+    ; 2) minimized sibling windows whose pre-minimize monitor is the current monitor
+    ; 3) minimized sibling windows whose pre-minimize monitor is another monitor
     ; This keeps minimized windows out of the cycle until the visible current-
     ; monitor sibling windows have already been shown.
     Critical, On
@@ -7490,8 +7496,7 @@ CycleAppWindows(activeProcessName, activeClass) {
         WinGet, mmState, MinMax, ahk_id %hwndID%
 
         if (mmState == -1) {
-            ; Minimized windows are classified by the monitor they would restore
-            ; onto, not by their current minimized icon state.
+            ; Windows classifies minimized windows using their pre-minimize rectangle.
             restoredMon := GetWindowDisplayNumber(hwndID)
             if (restoredMon = currentMon)
                 CurrentMonitorMinimizedWindows.Push(hwndID)
@@ -7633,7 +7638,7 @@ CycleAppWindows(activeProcessName, activeClass) {
             {
                 WinGet, mmState, MinMax, ahk_id %gwHwndId%
                 ; Flattening the three phases into GroupedWindows means phase 3 can
-                ; legally contain minimized windows restored to another monitor.
+                ; legally contain minimized windows assigned to another monitor.
                 ; Only visible windows are still constrained to the current monitor.
                 if (mmState > -1 && !IsWindowOnDisplayNumber(gwHwndId, currentMon)) {
                     cycleCount++
@@ -9310,7 +9315,22 @@ IsSysListViewBlankSpaceClick(xPos, yPos, ByRef clickType := "", expectedListHwnd
     return AreaLooksUniformFast(xPos, yPos)
 }
 
-; Retain mouse-down identity for native/WinForms click pairs and blank-space navigation.
+; Reject superseded file-view work; an omitted phase checks silently inside nested probes.
+; Only native lists and captured Explorer/file-dialog DirectUI clicks participate.
+_IsFileViewClickSuperseded(click, phase := "") {
+    if (!IsObject(click) || !click.isFileView)
+        return False
+    currentId := _SysListViewBlankClickState().id
+    if (currentId == click.id)
+        return False
+    if (phase != "")
+        _DebugTrace_ExplorerHeader("header_click_skipped"
+            , "hwnd=" . click.hwnd . " reason=superseded_click phase=" . phase
+            . " id=" . click.id . " currentId=" . currentId, True, click.tick)
+    return True
+}
+
+; Retain press identity for file-view cancellation and native/WinForms click pairs.
 _SysListViewBlankClickState() {
     static state := {id: 0, first: ""}
     return state
@@ -9328,6 +9348,12 @@ _BeginSysListViewClick(hwnd, ctrlNN, x, y, tick, sameHotkey) {
         , clickType: "", doubleClick: False}
     state.first := ""
     Critical, %priorCritical%
+    ; Capture cancellation eligibility once so later control/window changes cannot widen it.
+    click.isFileView := click.isList
+    if (!click.isList && InStr(ctrlNN, "DirectUIHWND", True)) {
+        WinGetClass, windowClass, ahk_id %hwnd%
+        click.isFileView := (windowClass == "CabinetWClass" || windowClass == "#32770")
+    }
     if (!click.isList) {
         return click
     }
@@ -10410,7 +10436,9 @@ _IsExplorerHeaderRetryTarget(target) {
 
 ; Retry a stationary unknown or non-header click once after release; require a positive header result.
 ; The deadline stops starting more parent reads; an individual provider call can outlast its budget.
-_RetryExplorerColumnHeaderClick(target, traceClickTick := 0) {
+_RetryExplorerColumnHeaderClick(target, traceClickTick := 0, click := "") {
+    if (_IsFileViewClickSuperseded(click))
+        return False
     if !_IsExplorerHeaderRetryTarget(target) {
         _DebugTrace_ExplorerHeader("header_click_retry_skipped", "reason=target_changed_before_retry", True, traceClickTick)
         return False
@@ -10418,12 +10446,16 @@ _RetryExplorerColumnHeaderClick(target, traceClickTick := 0) {
     retryStartTick := A_TickCount
     retryDeadlineTick := retryStartTick + 175
     Sleep, 20
+    if (_IsFileViewClickSuperseded(click))
+        return False
     if !_IsExplorerHeaderRetryTarget(target) {
         _DebugTrace_ExplorerHeader("header_click_retry_skipped", "reason=target_changed_during_retry_delay", True, traceClickTick)
         return False
     }
     readStatus := ""
     kind := ExplorerClickClassify(target.x, target.y, target.ctrlNN, readStatus, 100, retryDeadlineTick)
+    if (_IsFileViewClickSuperseded(click))
+        return False
     targetValid := _IsExplorerHeaderRetryTarget(target)
     recovered := (kind == "header" && targetValid)
     _DebugTrace_ExplorerHeader("header_click_retry_result"
@@ -11043,7 +11075,7 @@ _DebugTrace_FlushLButtonResizeSync() {
 
 ; Add one timestamped event to the low-overhead Explorer CtrlAdd trace. Events
 ; remain in memory until a terminal outcome or the safety limit requests a flush.
-_DebugTrace_ExplorerCtrlAdd(eventName, details := "", flushNow := False, requestId := "", deferFlush := False) {
+_DebugTrace_ExplorerCtrlAdd(eventName, details := "", flushNow := False, requestId := "", deferFlush := False, preserveCritical := False) {
     global explorerCtrlAddRequestId
     global debugTraceExplorerCtrlAddRequestOpen
     global explorerCtrlAddTraceBuffer
@@ -11079,6 +11111,8 @@ _DebugTrace_ExplorerCtrlAdd(eventName, details := "", flushNow := False, request
     if (details != "")
         traceLine .= " " . details
 
+    ; New cache diagnostics can preserve their caller's existing critical section.
+    tracePriorCritical := A_IsCritical
     Critical, On
     if !sessionHeaderWritten {
         explorerCtrlAddTraceBuffer .= "`r`n=== Explorer CtrlAdd trace session pid="
@@ -11088,19 +11122,24 @@ _DebugTrace_ExplorerCtrlAdd(eventName, details := "", flushNow := False, request
     }
     explorerCtrlAddTraceBuffer .= traceLine . "`r`n"
     shouldFlush := flushNow || StrLen(explorerCtrlAddTraceBuffer) >= k_explorerCtrlAddTraceBufferChars
-    Critical, Off
+    if preserveCritical
+        Critical, %tracePriorCritical%
+    else
+        Critical, Off
 
     if (shouldFlush && !deferFlush)
         _DebugTrace_FlushExplorerCtrlAdd()
 }
 
-; Record fresh Explorer tab/folder identity around a shortcut send without updating
-; navigation generations, observers, or path caches. All COM work is debug-gated.
+; Record fresh Explorer tab/folder identity without updating navigation state.
+; Both trace switches must allow these expensive reads; never start one with keys blocked.
+; Phases identify pre-validation or post-cleanup samples, not the instant of the send.
 ; Tab/foreground samples bracket the folder read because these calls are not atomic.
 _DebugTrace_ExplorerCtrlAddSendContext(hwnd, phase, requestId) {
-    global k_debugTraceExplorerCtrlAddEnabled
+    global blockKeys, k_debugTraceExplorerCtrlAddContextEnabled, k_debugTraceExplorerCtrlAddEnabled
 
-    if (!k_debugTraceExplorerCtrlAddEnabled || requestId = "")
+    if (!k_debugTraceExplorerCtrlAddEnabled || !k_debugTraceExplorerCtrlAddContextEnabled
+        || blockKeys || requestId = "")
         return
     WinGetClass, snapshotClass, ahk_id %hwnd%
     if (snapshotClass != "CabinetWClass")
@@ -11158,12 +11197,12 @@ _DebugTrace_ExplorerCtrlAddSendContext(hwnd, phase, requestId) {
 ; Reuse the CtrlAdd log and switch without adding Explorer/UIA/COM queries.
 ; clickTick identifies the captured DOWN where available; activation callbacks also log their queued ID.
 ; Terminal records schedule a delayed flush instead of writing inside the send/decision path.
-_DebugTrace_ExplorerHeader(eventName, details := "", terminal := False, clickTick := 0) {
+_DebugTrace_ExplorerHeader(eventName, details := "", terminal := False, clickTick := 0, preserveCritical := False) {
     global k_debugTraceExplorerCtrlAddEnabled
 
     if !k_debugTraceExplorerCtrlAddEnabled
         return
-    _DebugTrace_ExplorerCtrlAdd(eventName, "clickTick=" . clickTick . " " . details, False, 0, True)
+    _DebugTrace_ExplorerCtrlAdd(eventName, "clickTick=" . clickTick . " " . details, False, 0, True, preserveCritical)
     if terminal
         SetTimer, _DebugTrace_FlushExplorerHeader, -100
 }
@@ -11521,7 +11560,7 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
     columnState := _ColumnWidthCacheState()
     if ((IsObject(columnState.snapshot) && columnState.snapshot.hwnd == eventHwnd)
         || (IsObject(columnState.target) && columnState.target.hwnd == eventHwnd)) {
-        _InvalidateColumnWidthCache()
+        _InvalidateColumnWidthCache(True, "navigation")
         _RequestColumnWidthRefresh(eventHwnd, 0, "navigation", True)
     }
 
@@ -13340,7 +13379,7 @@ _ReadExplorerColumnWidths(manager)
 ; Observe one already-confirmed Explorer header hold without retaining gesture state.
 ; Capture the end-of-wait tick and pointer target before reading widths again,
 ; so neither click duration nor movement includes work after the release wait.
-ObserveExplorerColumnResize(hwnd, ByRef releaseTick, traceClickTick := 0, ByRef releasePoint := "")
+ObserveExplorerColumnResize(hwnd, ByRef releaseTick, traceClickTick := 0, ByRef releasePoint := "", click := "")
 {
     global k_debugTraceExplorerCtrlAddEnabled
 
@@ -13351,6 +13390,8 @@ ObserveExplorerColumnResize(hwnd, ByRef releaseTick, traceClickTick := 0, ByRef 
     before := ""
     if (windowClass == "CabinetWClass" && WinExist("A") == hwnd && GetKeyState("LButton", "P"))
         before := _CaptureExplorerColumnWidths(hwnd)
+    if (_IsFileViewClickSuperseded(click))
+        return False
     ; A release during the initial COM read leaves no proven pre-resize baseline.
     baselineReady := IsObject(before) && GetKeyState("LButton", "P")
     if traceThisCall {
@@ -13361,6 +13402,8 @@ ObserveExplorerColumnResize(hwnd, ByRef releaseTick, traceClickTick := 0, ByRef 
         traceWaitTick := A_TickCount
     }
     KeyWait, LButton, U T5
+    if (_IsFileViewClickSuperseded(click))
+        return False
     releaseTick := A_TickCount
     MouseGetPos, releaseX, releaseY, releaseHwnd, releaseCtrl
     releasePoint := {x: releaseX, y: releaseY, hwnd: releaseHwnd, ctrlNN: releaseCtrl}
@@ -13378,6 +13421,8 @@ ObserveExplorerColumnResize(hwnd, ByRef releaseTick, traceClickTick := 0, ByRef 
     if traceThisCall
         traceProbeTick := A_TickCount
     after := _CaptureExplorerColumnWidths(hwnd)
+    if (_IsFileViewClickSuperseded(click))
+        return False
     widthsChanged := _HaveExplorerColumnWidthsChanged(before, after)
     if traceThisCall
         _DebugTrace_ExplorerHeader("header_resize_comparison"
@@ -13570,9 +13615,13 @@ _ProcessLButton() {
     }
     columnWidthGesture := _TakeColumnWidthBaseline(hwnd, ctrlNN)
     try {
+        if (_IsFileViewClickSuperseded(listViewClick, "after_width_baseline"))
+            Return
         _RunLButtonGesture(columnWidthGesture, hwnd, ctrlNN, x, y, activeBeforeLButton, listViewClick)
     } finally {
-        _FinishColumnWidthGesture(columnWidthGesture)
+        ; An obsolete click must not seed another width-refresh request.
+        if (!_IsFileViewClickSuperseded(listViewClick))
+            _FinishColumnWidthGesture(columnWidthGesture)
     }
 }
 
@@ -13580,11 +13629,15 @@ _ProcessLButton() {
 _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBeforeLButton, listViewClick) {
     global
     local _winClassD
-    local directUIClickKind, directUIReadStatus, headerReleasePoint, headerRetryTarget
-    local headerTraceCandidate, headerTraceDownTick, headerTraceProbeTick, initTime
+    local columnResizeDetected, directUIClickKind, directUIReadStatus, headerReleasePoint, headerRetryTarget
+    local headerRetrySucceeded, headerTraceCandidate, headerTraceDownTick, headerTraceProbeTick, initTime
     local isColumnHeader, isExplorerDirectUIClick, isExplorerDirectUIColumnHeader
     local isExplorerNavigationHeader, isItemClick, navigationHeaderKind
     local navigationStartPath, nonExplorerDownListViewHwnd, rlsTime, shouldCaptureNavigationPath, timeDiff
+
+    if (_IsFileViewClickSuperseded(listViewClick, "before_gesture")) {
+        Return
+    }
 
     ; The first blank click defers alignment for 125 ms so a second click can
     ; cancel that pending single-click action before double-click navigation.
@@ -13592,6 +13645,7 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
 
     ; Preserve the width baseline before the potentially slow accessibility probe.
     if (listViewClick.isList && !_ClassifySysListViewClick(listViewClick)) {
+        _IsFileViewClickSuperseded(listViewClick, "after_native_classification")
         Return
     }
 
@@ -13625,12 +13679,18 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     headerRetryTarget := ""
     if (_winClassD == "CabinetWClass" && isExplorerDirectUIClick)
         headerRetryTarget := _CaptureExplorerHeaderRetryTarget(_winIdD, _winCtrlD, lbX1, lbY1)
+    if (_IsFileViewClickSuperseded(listViewClick, "after_header_target")) {
+        Return
+    }
 
     ; Classify a header click before any directory lookup. A recognized Refresh
     ; keeps the same directory, so it skips GetExplorerPath() entirely.
     navigationHeaderKind := ""
     if (isExplorerNavigationHeader)
         navigationHeaderKind := _GetExplorerHeaderNavigationKind(lbX1, lbY1, 250)
+    if (_IsFileViewClickSuperseded(listViewClick, "after_navigation_header")) {
+        Return
+    }
 
     navigationStartPath := ""
     shouldCaptureNavigationPath := ((_winClassD == "CabinetWClass" || _winClassD == "#32770")
@@ -13642,6 +13702,9 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
         headerTraceProbeTick := A_TickCount
     if (shouldCaptureNavigationPath)
         navigationStartPath := GetExplorerPath(_winIdD)
+    if (_IsFileViewClickSuperseded(listViewClick, "after_initial_path_probe")) {
+        Return
+    }
     if headerTraceCandidate {
         _DebugTrace_ExplorerHeader("header_click_path_probe"
             , "hwnd=" . _winIdD . " lookupRequested=" . shouldCaptureNavigationPath
@@ -13659,6 +13722,9 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
             directUIClickKind := DialogClickClassify(lbX1, lbY1, _winCtrlD)
         else
             directUIClickKind := ExplorerClickClassify(lbX1, lbY1, _winCtrlD, directUIReadStatus)
+    }
+    if (_IsFileViewClickSuperseded(listViewClick, "after_directui_classification")) {
+        Return
     }
 
     if headerTraceCandidate
@@ -13678,6 +13744,10 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     }
     if ((_winClassD == "CabinetWClass" && directUIClickKind == "item") || desktopDragItem)
         _StartDesktopIconDrag(_winIdD, lbX1, lbY1)
+
+    if (_IsFileViewClickSuperseded(listViewClick, "before_double_click_capture")) {
+        Return
+    }
 
     ; A confirmed column header can sort or resize a column, but never opens a
     ; folder, so exclude it from DirectUI double-click navigation detection.
@@ -13713,7 +13783,7 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     }
 
     ; A newer press may have arrived during the title-bar/accessibility probes.
-    if (listViewClick.isList && _SysListViewBlankClickState().id != listViewClick.id) {
+    if (_IsFileViewClickSuperseded(listViewClick, "after_titlebar_probes")) {
         Return
     }
     tooltip,
@@ -13746,6 +13816,10 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
             _DebugTrace_ExplorerHeader("header_click_routed"
                 , "hwnd=" . _winIdD . " reason=resize_block_cleared_by_file_view_double_click", True, headerTraceDownTick)
         KeyWait, LButton, U T3
+        if (_IsFileViewClickSuperseded(listViewClick, "after_unlock_release_wait")) {
+            GoSub, EnableTimers
+            Return
+        }
 
         If !GetKeyState("LButton", "P") {
             if (isExplorerDirectUIClick && directUIClickKind == "item") {
@@ -13821,6 +13895,10 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
         }
 
         KeyWait, Lbutton, U T3
+        if (_IsFileViewClickSuperseded(listViewClick, "after_double_click_release_wait")) {
+            GoSub, EnableTimers
+            Return
+        }
 
         if (_winClassD == "CabinetWClass" || _winClassD == "#32770") {
             ; Every DirectUI shell double-click now uses its captured mouse-down
@@ -13892,6 +13970,10 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
 
             If (!isColumnHeader && (isBlankSpaceExplorer || isItemClick)) {
                 Loop,20 {
+                    if (_IsFileViewClickSuperseded(listViewClick, "before_path_poll")) {
+                        GoSub, EnableTimers
+                        Return
+                    }
                     if (WinExist("A") != _winIdD) {
                         if headerTraceCandidate
                             _DebugTrace_ExplorerHeader("header_click_skipped"
@@ -13901,6 +13983,10 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
                         Return
                     }
                     prevPath := GetExplorerPath(_winIdD)
+                    if (_IsFileViewClickSuperseded(listViewClick, "after_path_poll")) {
+                        GoSub, EnableTimers
+                        Return
+                    }
                     if (prevPath != "")
                         break
 
@@ -13915,7 +14001,13 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     ; Retain the pointer target from the release wait, before the observer's second width read.
     headerReleasePoint := ""
     if (!k_useColumnWidthResizeComparison && _winClassD == "CabinetWClass" && isExplorerDirectUIColumnHeader) {
-        if (ObserveExplorerColumnResize(_winIdD, rlsTime, headerTraceCandidate ? headerTraceDownTick : 0, headerReleasePoint)) {
+        columnResizeDetected := ObserveExplorerColumnResize(_winIdD, rlsTime
+            , headerTraceCandidate ? headerTraceDownTick : 0, headerReleasePoint, listViewClick)
+        if (_IsFileViewClickSuperseded(listViewClick, "after_header_resize_observer")) {
+            GoSub, EnableTimers
+            Return
+        }
+        if (columnResizeDetected) {
             if headerTraceCandidate
                 _DebugTrace_ExplorerHeader("header_click_skipped", "hwnd=" . _winIdD . " reason=manual_resize_detected", True, headerTraceDownTick)
             _SetColumnAutoAlignBlock(_winIdD)
@@ -13926,7 +14018,7 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     else
         KeyWait, LButton, U T5
 
-    if (listViewClick.isList && _SysListViewBlankClickState().id != listViewClick.id) {
+    if (_IsFileViewClickSuperseded(listViewClick, "after_release_wait")) {
         GoSub, EnableTimers
         Return
     }
@@ -13971,15 +14063,22 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     if (_winClassD == "CabinetWClass"
      && (directUIClickKind == "unknown" || (directUIClickKind == "other" && directUIReadStatus == "non_header"))
      && timeDiff < Floor(k_DoubleClickTime/2) && lbX1 == lbX2 && lbY1 == lbY2
-     && _winIdU == _winIdD && _winCtrlU == _winCtrlD
-     && _RetryExplorerColumnHeaderClick(headerRetryTarget, headerTraceCandidate ? headerTraceDownTick : 0)) {
-        directUIClickKind := "header"
-        isExplorerDirectUIColumnHeader := True
-        isColumnHeader := True
-        isItemClick := False
-        isBlankSpaceExplorer := False
-        ; Clear the uncertain click candidate now that its header identity is known.
-        _CaptureExplorerDirectUIDoubleClick(_winIdD, _winClassD, _winCtrlD, lbX1, lbY1, navigationStartPath, True)
+     && _winIdU == _winIdD && _winCtrlU == _winCtrlD) {
+        headerRetrySucceeded := _RetryExplorerColumnHeaderClick(headerRetryTarget
+            , headerTraceCandidate ? headerTraceDownTick : 0, listViewClick)
+        if (_IsFileViewClickSuperseded(listViewClick, "after_header_retry")) {
+            GoSub, EnableTimers
+            Return
+        }
+        if (headerRetrySucceeded) {
+            directUIClickKind := "header"
+            isExplorerDirectUIColumnHeader := True
+            isColumnHeader := True
+            isItemClick := False
+            isBlankSpaceExplorer := False
+            ; Clear the uncertain click candidate now that its header identity is known.
+            _CaptureExplorerDirectUIDoubleClick(_winIdD, _winClassD, _winCtrlD, lbX1, lbY1, navigationStartPath, True)
+        }
     }
 
     ; Proven widths, rather than late pointer coordinates or accessibility time,
@@ -14064,6 +14163,10 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
                 ; Get UIA element
                 pt    := SafeUIA_ElementFromPoint(lbX2, lbY2, "", 2000)
                 ctype := SafeUIA_GetControlType(pt)
+                if (_IsFileViewClickSuperseded(listViewClick, "after_release_classification")) {
+                    GoSub, EnableTimers
+                    Return
+                }
                 if headerTraceCandidate
                     _DebugTrace_ExplorerHeader("header_click_release_type"
                         , "hwnd=" . _winIdU . " ctrlNN=[" . _winCtrlU . "] controlType=[" . ctype . "]"
@@ -14082,6 +14185,10 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
                         , False, 0)
                     directHeaderFocusSucceeded := EnsureFocusedCtrlNN(_winIdU, _winCtrlU, 60, 15)
                     Sleep, 75
+                    if (_IsFileViewClickSuperseded(listViewClick, "after_header_focus_wait")) {
+                        GoSub, EnableTimers
+                        Return
+                    }
                     directHeaderSendSucceeded := SendCtrlNumpadAdd()
                     _DebugTrace_ExplorerHeader("direct_header_ctrladd_result"
                         , "source=active_header_uia_controltype_50026 hwnd=" . _winIdU . " ctrlNN=[" . _winCtrlU . "]"
@@ -15680,6 +15787,10 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                             . " resolvedHwnd=" . resolvedHwnd
                             , False, traceRequestId)
 
+    ; Keep optional slow diagnostics ahead of all target validation and focus work.
+    if traceThisCall
+        _DebugTrace_ExplorerCtrlAddSendContext(initTargetHwnd, "before_target_validation", traceRequestId)
+
     TargetControl     := hasResolvedTarget ? _ValidateResolvedCtrlAddTarget(initTargetHwnd, resolvedTarget) : ""
     if (hasResolvedTarget && TargetControl = "") {
         _DebugTrace_ExplorerCtrlAdd("sendctrladd_aborted"
@@ -16008,15 +16119,13 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
             columnWidthSendIssued := False
             BeginBlockKeys()
             try {
-                if traceThisCall
-                    _DebugTrace_ExplorerCtrlAddSendContext(initTargetHwnd, "before_send", traceRequestId)
                 ctrlNumpadAddStartTick := A_TickCount
                 if traceThisCall
                     _DebugTrace_ExplorerCtrlAdd("ctrl_numpadadd_send"
                         , "targetCtrl=[" . TargetControl . "]"
                         . " initialFocus=[" . initFocusedCtrlNN . "]"
                         , False, traceRequestId)
-                _InvalidateColumnWidthCache()
+                _InvalidateColumnWidthCache(True, "resolved_auto_align")
                 columnWidthSendEpoch := _ColumnWidthCacheState().epoch
                 Send, ^{NumpadAdd}
                 columnWidthSendIssued := True
@@ -16025,8 +16134,6 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                         , "elapsedMs=" . (A_TickCount - ctrlNumpadAddStartTick)
                         . " targetCtrl=[" . TargetControl . "]"
                         , False, traceRequestId)
-                if traceThisCall
-                    _DebugTrace_ExplorerCtrlAddSendContext(initTargetHwnd, "after_send", traceRequestId)
 
                 If ((InStr(initFocusedCtrlNN,"Edit",True)
                   || (restoreTreeFocus && InStr(initFocusedCtrlNN,"Tree",True)))
@@ -16137,6 +16244,9 @@ SendCtrlAdd(initTargetHwnd := "", initTargetClass := "", initFocusedCtrlNN := ""
                         , False, traceRequestId)
                 }
 
+                ; Input and Ctrl cleanup must finish before any optional slow snapshot.
+                if (traceThisCall && columnWidthSendIssued)
+                    _DebugTrace_ExplorerCtrlAddSendContext(initTargetHwnd, "after_input_cleanup", traceRequestId)
             }
         }
         else if traceThisCall
@@ -16261,19 +16371,29 @@ _ColumnWidthTraceClock() {
 }
 
 ; Read the selected provider and retain window/control identity and geometry.
-_CaptureColumnWidthSnapshot(target) {
+_CaptureColumnWidthSnapshot(target, ByRef failureReason := "") {
     inputCritical := A_IsCritical
     mouseInputId := _ColumnWidthCacheState().mouseInputId
-    if (!IsObject(target) || !IsForegroundWindow(target.hwnd))
+    failureReason := "target_unavailable"
+    if !IsObject(target)
+        return ""
+    failureReason := "not_foreground_before_read"
+    if !IsForegroundWindow(target.hwnd)
         return ""
     data := target.kind == "native" ? _CaptureNativeColumnWidths(target.ctrlHwnd)
         : _CaptureExplorerColumnWidths(target.hwnd)
-    if !IsObject(data)
+    if !IsObject(data) {
+        failureReason := target.kind == "native" ? "native_width_read_failed" : "explorer_width_read_failed"
         return ""
+    }
     controlRect := _GetColumnWidthRect(target.ctrlHwnd)
     windowRect := _GetColumnWidthRect(target.hwnd)
-    if (controlRect == "" || windowRect == "" || !IsForegroundWindow(target.hwnd))
+    if (controlRect == "" || windowRect == "" || !IsForegroundWindow(target.hwnd)) {
+        failureReason := controlRect == "" ? "control_rectangle_unavailable"
+            : windowRect == "" ? "window_rectangle_unavailable" : "not_foreground_after_read"
         return ""
+    }
+    failureReason := ""
     hwnd := target.hwnd
     WinGetTitle, title, ahk_id %hwnd%
     ; Process queued button/wheel conditions after a blocking provider read.
@@ -16371,7 +16491,7 @@ _HandleColumnHeaderWidthResult(gesture, hwnd, ctrlNN) {
 
     _DebugTrace_ExplorerHeader("column_width_capture_owner", "hwnd=" . hwnd . " owner=header", False, gesture.tick)
     readStartTick := A_TickCount
-    after         := _CaptureColumnWidthSnapshot(gesture.target)
+    after         := _CaptureColumnWidthSnapshot(gesture.target, captureReason)
 
     if !_CanCompareColumnWidthGesture(gesture, hwnd, reason) {
         _DebugTrace_ExplorerHeader("header_width_comparison_skipped"
@@ -16381,19 +16501,20 @@ _HandleColumnHeaderWidthResult(gesture, hwnd, ctrlNN) {
 
     if !IsObject(after) {
         _DebugTrace_ExplorerHeader("header_width_comparison_skipped"
-            , "hwnd=" . hwnd . " phase=after_capture reason=snapshot_read_failed", True, gesture.tick)
-        _InvalidateColumnWidthCache()
+            , "hwnd=" . hwnd . " phase=after_capture reason=snapshot_read_failed readReason=" . captureReason, True, gesture.tick)
+        _InvalidateColumnWidthCache(True, "header_read_failed")
         _RequestColumnWidthRefresh(hwnd, gesture.target.ctrlHwnd, "header_read_failed", True)
         return
     }
 
     ; Read-input checks govern future cache storage, never this comparison.
-    gesture.published := _PublishColumnWidthSnapshot(after, gesture.epoch, readStartTick)
+    gesture.published := _PublishColumnWidthSnapshot(after, gesture.epoch, readStartTick, 0, publishReason)
     reason            := "no_completed_baseline"
     result            := IsObject(gesture.before) ? _CompareColumnWidthSnapshots(gesture.before, after, reason) : "unknown"
     _DebugTrace_ExplorerHeader("header_width_comparison"
         , "hwnd=" . hwnd . " kind=" . gesture.target.kind . " result=" . result . " reason=" . reason
-        . " cachePublished=" . gesture.published, True, gesture.tick)
+        . " cachePublished=" . gesture.published . " publicationReason=" . publishReason
+        . " baselineReason=" . gesture.baselineReason, True, gesture.tick)
     ; Recheck after trace/provider work before changing the block or sending input.
     if !_CanCompareColumnWidthGesture(gesture, hwnd, reason)
         return
@@ -16419,7 +16540,8 @@ _HandleColumnHeaderWidthResult(gesture, hwnd, ctrlNN) {
 }
 
 ; Cancel superseded work; known view/width changes also clear the retained snapshot.
-_InvalidateColumnWidthCache(clearSnapshot := True) {
+_InvalidateColumnWidthCache(clearSnapshot := True, cause := "unspecified") {
+    global k_debugTraceExplorerCtrlAddEnabled
     state := _ColumnWidthCacheState()
     priorCritical := A_IsCritical
     Critical, On
@@ -16433,21 +16555,37 @@ _InvalidateColumnWidthCache(clearSnapshot := True) {
     }
     if clearSnapshot
         state.snapshot := ""
+    traceEpoch := state.epoch
+    traceRefreshId := state.refreshId
     Critical, %priorCritical%
+    if k_debugTraceExplorerCtrlAddEnabled
+        _DebugTrace_ExplorerHeader("column_width_cache_invalidated"
+            , "cause=" . cause . " action=" . (clearSnapshot ? "cleared" : "preserved")
+            . " hadSnapshot=" . IsObject(previousSnapshot) . " epoch=" . traceEpoch . " refreshId=" . traceRefreshId
+            . " hwnd=" . (IsObject(previousSnapshot) ? previousSnapshot.hwnd : 0)
+            . " ctrlHwnd=" . (IsObject(previousSnapshot) ? previousSnapshot.ctrlHwnd : 0), False, 0, True)
 }
 
 ; Check the read's discrete input marker and physical keyboard time, not pointer
 ; movement. Critical reads retain the old physical-input guard because their
 ; queued mouse conditions cannot run until the caller permits interruption.
-_IsColumnWidthReadInputValid(snapshot, readStartTick) {
+_IsColumnWidthReadInputValid(snapshot, readStartTick, ByRef failureReason := "") {
+    failureReason := "snapshot_input_marker_unavailable"
     if (!IsObject(snapshot) || !snapshot.HasKey("mouseInputId"))
         return False
     elapsedMs := A_TickCount - readStartTick
-    return (_ColumnWidthCacheState().mouseInputId == snapshot.mouseInputId
-        && !GetKeyState("LButton", "P") && !GetKeyState("RButton", "P") && !GetKeyState("MButton", "P")
-        && !GetKeyState("XButton1", "P") && !GetKeyState("XButton2", "P")
-        && A_TimeIdleKeyboard > elapsedMs
+    ; Record existing checks once and preserve their short-circuit order.
+    valid := ((mouseUnchanged := _ColumnWidthCacheState().mouseInputId == snapshot.mouseInputId)
+        && !(leftHeld := GetKeyState("LButton", "P")) && !(rightHeld := GetKeyState("RButton", "P"))
+        && !(middleHeld := GetKeyState("MButton", "P")) && !(x1Held := GetKeyState("XButton1", "P"))
+        && !(x2Held := GetKeyState("XButton2", "P"))
+        && ((keyboardIdleMs := A_TimeIdleKeyboard) > elapsedMs)
         && (!snapshot.inputCritical || A_TimeIdlePhysical > elapsedMs))
+    failureReason := valid ? "" : !mouseUnchanged ? "mouse_input_during_read"
+        : leftHeld ? "lbutton_held" : rightHeld ? "rbutton_held" : middleHeld ? "mbutton_held"
+        : x1Held ? "xbutton1_held" : x2Held ? "xbutton2_held"
+        : keyboardIdleMs <= elapsedMs ? "keyboard_input_during_read" : "physical_input_during_critical_read"
+    return valid
 }
 
 ; Existing handlers and never-active fallback conditions share this counter.
@@ -16461,10 +16599,34 @@ _NoteColumnWidthMouseInput() {
     return False
 }
 
+; Format only recorded refresh diagnostics; this makes no Explorer or width queries.
+_FormatColumnWidthRefreshTrace(request) {
+    global k_debugTraceExplorerCtrlAddEnabled
+    if (!k_debugTraceExplorerCtrlAddEnabled || !IsObject(request.trace))
+        return ""
+    trace := request.trace
+    return " hwnd=" . request.hwnd . " ctrlHwnd=" . (IsObject(request.target) ? request.target.ctrlHwnd : 0)
+        . " epoch=" . request.epoch . " refreshId=" . request.id . " elapsedMs=" . (A_TickCount - trace.startedTick)
+        . " lastReason=" . trace.lastReason . " reads=" . trace.readCount . " failedReads=" . trace.failedReads
+        . " inputWaits=" . trace.inputWaits . " foregroundWaits=" . trace.foregroundWaits
+        . " targetWaits=" . trace.targetWaits . " stabilityWaits=" . trace.stabilityWaits
+}
+
+; Count a diagnostic outcome without logging every retry or influencing its delay.
+_NoteColumnWidthRefreshTrace(request, reason := "", counter := "") {
+    global k_debugTraceExplorerCtrlAddEnabled
+    if (!k_debugTraceExplorerCtrlAddEnabled || !IsObject(request.trace))
+        return
+    if (reason != "")
+        request.trace.lastReason := reason
+    if (counter != "")
+        request.trace[counter] += 1
+}
+
 ; Run only bounded refresh requests created by file-view input or known changes.
 ; Publication rejects discrete input during a read; pointer movement is allowed.
 _RefreshColumnWidthCache(request) {
-    global k_useColumnWidthResizeComparison
+    global k_debugTraceExplorerCtrlAddEnabled, k_useColumnWidthResizeComparison
 
     state := _ColumnWidthCacheState()
     if (!k_useColumnWidthResizeComparison || request.epoch != state.epoch || request.id != state.refreshId)
@@ -16472,13 +16634,16 @@ _RefreshColumnWidthCache(request) {
 
     if (A_TickCount >= request.deadline) {
         state.callback := ""
-        _DebugTrace_ExplorerHeader("column_width_refresh_stopped", "source=" . request.source . " reason=deadline", True)
+        _DebugTrace_ExplorerHeader("column_width_refresh_stopped", "source=" . request.source . " reason=deadline" . _FormatColumnWidthRefreshTrace(request), True, 0, True)
         return
     }
 
-    if (!IsForegroundWindow(request.hwnd) || GetKeyState("LButton", "P")
-        || GetKeyState("RButton", "P") || GetKeyState("MButton", "P")
-        || GetKeyState("XButton1", "P") || GetKeyState("XButton2", "P") || A_TimeIdleKeyboard < 75) {
+    if (!(foregroundReady := IsForegroundWindow(request.hwnd)) || (leftHeld := GetKeyState("LButton", "P"))
+        || (rightHeld := GetKeyState("RButton", "P")) || (middleHeld := GetKeyState("MButton", "P"))
+        || (x1Held := GetKeyState("XButton1", "P")) || (x2Held := GetKeyState("XButton2", "P")) || A_TimeIdleKeyboard < 75) {
+        waitReason := !foregroundReady ? "not_foreground" : leftHeld ? "lbutton_held" : rightHeld ? "rbutton_held"
+            : middleHeld ? "mbutton_held" : x1Held ? "xbutton1_held" : x2Held ? "xbutton2_held" : "keyboard_not_quiet"
+        _NoteColumnWidthRefreshTrace(request, waitReason, foregroundReady ? "inputWaits" : "foregroundWaits")
         _QueueColumnWidthRefresh(request)
         return
     }
@@ -16490,6 +16655,7 @@ _RefreshColumnWidthCache(request) {
             return
 
         if !IsObject(target) {
+            _NoteColumnWidthRefreshTrace(request, "target_unresolved", "targetWaits")
             request.previous := ""
             _QueueColumnWidthRefresh(request, 75, True)
             return
@@ -16501,21 +16667,29 @@ _RefreshColumnWidthCache(request) {
         request.target := target
     }
 
+    _NoteColumnWidthRefreshTrace(request, "", "readCount")
     readStartTick := A_TickCount
-    snapshot      := _CaptureColumnWidthSnapshot(request.target)
+    snapshot      := _CaptureColumnWidthSnapshot(request.target, captureReason)
     if (request.epoch != state.epoch || request.id != state.refreshId)
         return
 
     ; A completed read ends a failure streak, even if later input rejects it.
     if IsObject(snapshot)
         request.failureDelayMs := 75
-    if !_IsColumnWidthReadInputValid(snapshot, readStartTick) {
+    if !_IsColumnWidthReadInputValid(snapshot, readStartTick, inputReason) {
+        _NoteColumnWidthRefreshTrace(request, IsObject(snapshot) ? inputReason : captureReason
+            , IsObject(snapshot) ? "inputWaits" : "failedReads")
         if !IsObject(snapshot) {
             priorCritical := A_IsCritical
             Critical, On
             previousSnapshot := state.snapshot
-            if (request.epoch == state.epoch && request.id == state.refreshId)
+            if (request.epoch == state.epoch && request.id == state.refreshId) {
                 state.snapshot := ""
+                if k_debugTraceExplorerCtrlAddEnabled
+                    _DebugTrace_ExplorerHeader("column_width_cache_invalidated"
+                        , "cause=" . captureReason . " action=cleared epoch=" . request.epoch . " refreshId=" . request.id
+                        . " hwnd=" . request.hwnd . " hadSnapshot=" . IsObject(previousSnapshot), False, 0, True)
+            }
             Critical, %priorCritical%
         }
         request.previous := ""
@@ -16525,13 +16699,15 @@ _RefreshColumnWidthCache(request) {
 
     if (request.stable && (!IsObject(request.previous)
         || _CompareColumnWidthSnapshots(request.previous, snapshot, reason) != "unchanged")) {
+        _NoteColumnWidthRefreshTrace(request, !IsObject(request.previous) ? "awaiting_second_sample"
+            : "stability_" . reason, "stabilityWaits")
         request.previous := snapshot
         ; Recheck the candidate sooner while retaining two matching samples.
         _QueueColumnWidthRefresh(request, 25)
         return
     }
 
-    if _PublishColumnWidthSnapshot(snapshot, request.epoch, readStartTick, request.id) {
+    if _PublishColumnWidthSnapshot(snapshot, request.epoch, readStartTick, request.id, publishReason) {
         priorCritical := A_IsCritical
         Critical, On
         if (state.epoch == request.epoch && state.refreshId == request.id) {
@@ -16540,12 +16716,19 @@ _RefreshColumnWidthCache(request) {
             state.refreshId += 1
         }
         Critical, %priorCritical%
-    } else
+        _NoteColumnWidthRefreshTrace(request, "published")
+        if IsObject(request.trace)
+            _DebugTrace_ExplorerHeader("column_width_refresh_completed"
+                , "source=" . request.source . _FormatColumnWidthRefreshTrace(request), True, 0, True)
+    } else {
+        _NoteColumnWidthRefreshTrace(request, publishReason)
         _QueueColumnWidthRefresh(request)
+    }
 }
 
 ; Publish only a completed, uninterrupted read for the current view operation.
-_PublishColumnWidthSnapshot(snapshot, epoch, readStartTick, refreshId := 0) {
+_PublishColumnWidthSnapshot(snapshot, epoch, readStartTick, refreshId := 0, ByRef failureReason := "") {
+    failureReason := "snapshot_unavailable"
     if !IsObject(snapshot)
         return False
     ; Drain newly queued mouse conditions before entering the storage section.
@@ -16555,15 +16738,19 @@ _PublishColumnWidthSnapshot(snapshot, epoch, readStartTick, refreshId := 0) {
     priorCritical := A_IsCritical
     Critical, On
     previousSnapshot := state.snapshot
-    valid := (state.epoch == epoch && (!refreshId || state.refreshId == refreshId)
-        && _IsColumnWidthReadInputValid(snapshot, readStartTick) && IsForegroundWindow(snapshot.hwnd))
+    valid := ((epochMatches := state.epoch == epoch)
+        && (refreshMatches := (!refreshId || state.refreshId == refreshId))
+        && (inputValid := _IsColumnWidthReadInputValid(snapshot, readStartTick, inputReason))
+        && IsForegroundWindow(snapshot.hwnd))
     if valid
         state.snapshot := snapshot
     Critical, %priorCritical%
+    failureReason := valid ? "" : !epochMatches ? "operation_changed"
+        : !refreshMatches ? "refresh_replaced" : !inputValid ? inputReason : "not_foreground_at_publish"
     if valid
         _DebugTrace_ExplorerHeader("column_width_snapshot_ready"
             , "hwnd=" . snapshot.hwnd . " ctrlHwnd=" . snapshot.ctrlHwnd
-            . " kind=" . snapshot.kind . " epoch=" . epoch, True)
+            . " kind=" . snapshot.kind . " epoch=" . epoch . " refreshId=" . refreshId, True)
     return valid
 }
 
@@ -16595,7 +16782,7 @@ _QueueColumnWidthRefresh(request, delayMs := 75, failedRead := False) {
 ; Seed/reseed the known file view after activation, a click, navigation, or sizing.
 ; Explorer shortcut sizing requests require two matching reads before publication.
 _RequestColumnWidthRefresh(hwnd, ctrlHwnd := 0, source := "operation", stable := False) {
-    global k_useColumnWidthResizeComparison
+    global k_debugTraceExplorerCtrlAddEnabled, k_useColumnWidthResizeComparison
 
     if (!k_useColumnWidthResizeComparison || !hwnd || (source != "click_release" && !IsForegroundWindow(hwnd)))
         return
@@ -16636,6 +16823,10 @@ _RequestColumnWidthRefresh(hwnd, ctrlHwnd := 0, source := "operation", stable :=
                 , source: source
                 , stable: stable
                 , target: target}
+    ; These fields only summarize diagnostics; no scheduling or acceptance uses them.
+    if k_debugTraceExplorerCtrlAddEnabled
+        request.trace := {failedReads: 0, foregroundWaits: 0, inputWaits: 0, lastReason: "queued"
+            , readCount: 0, stabilityWaits: 0, startedTick: request.deadline - 5000, targetWaits: 0}
     ; Start at the next timer opportunity; readiness/input checks still apply.
     _QueueColumnWidthRefresh(request, 1)
     Critical, %priorCritical%
@@ -16685,7 +16876,7 @@ _ResolveColumnWidthTarget(hwnd, ctrlNN, ctrlHwnd := 0) {
 ; Retain one completed pre-click snapshot and freeze a reference for this gesture.
 ; Known changes invalidate it; the owner seeds the next baseline after handling.
 _TakeColumnWidthBaseline(hwnd, ctrlNN) {
-    global k_useColumnWidthResizeComparison
+    global k_debugTraceExplorerCtrlAddEnabled, k_useColumnWidthResizeComparison
 
     if !k_useColumnWidthResizeComparison
         return ""
@@ -16693,8 +16884,9 @@ _TakeColumnWidthBaseline(hwnd, ctrlNN) {
     priorCritical := A_IsCritical
     Critical, On
     before := state.snapshot
+    baselineTick := IsObject(before) ? before.capturedTick : 0
     ; Cancel superseded work while retaining the immutable completed measurement.
-    _InvalidateColumnWidthCache(False)
+    _InvalidateColumnWidthCache(False, "mouse_down")
     epoch := state.epoch
     tick := A_TickCount
     Critical, %priorCritical%
@@ -16702,25 +16894,45 @@ _TakeColumnWidthBaseline(hwnd, ctrlNN) {
     Critical, On
     if (state.epoch != epoch) {
         Critical, %priorCritical%
-        return {before: "", epoch: epoch, target: target, tick: tick}
+        if k_debugTraceExplorerCtrlAddEnabled
+            _DebugTrace_ExplorerHeader("column_width_baseline"
+                , "hwnd=" . hwnd . " reused=0 reason=operation_changed epoch=" . epoch, True, tick, True)
+        return {baselineReason: "operation_changed", before: "", epoch: epoch, target: target, tick: tick}
     }
-    if (!IsObject(before) || !IsObject(target) || !IsForegroundWindow(hwnd)
-        || before.kind != target.kind || before.hwnd != hwnd || before.ctrlHwnd != target.ctrlHwnd
-        || before.capturedTick >= tick)
+    baselineReason := "reused"
+    ; Capture the first failed existing check without additional target queries.
+    if (!(hasBefore := IsObject(before)) || !(hasTarget := IsObject(target))
+        || !(foregroundReady := IsForegroundWindow(hwnd)) || (providerChanged := before.kind != target.kind)
+        || (windowChanged := before.hwnd != hwnd) || (controlChanged := before.ctrlHwnd != target.ctrlHwnd)
+        || before.capturedTick >= tick) {
+        baselineReason := !hasBefore ? "cache_empty" : !hasTarget ? "target_unresolved"
+            : !foregroundReady ? "not_foreground" : providerChanged ? "provider_changed"
+            : windowChanged ? "window_changed" : controlChanged ? "control_changed" : "snapshot_not_before_click"
         before := ""
+    }
     ; Retention follows view/operation identity, not the former two-second expiry.
     if (IsObject(state.snapshot) && (state.snapshot.hwnd != hwnd
         || (IsObject(target) && state.snapshot.ctrlHwnd != target.ctrlHwnd)
-        || (!IsObject(target) && (InStr(ctrlNN, "SysListView32", True) || InStr(ctrlNN, "SysHeader32", True)))))
+        || (!IsObject(target) && (InStr(ctrlNN, "SysListView32", True) || InStr(ctrlNN, "SysHeader32", True))))) {
+        discardedSnapshot := state.snapshot
         state.snapshot := ""
+        if k_debugTraceExplorerCtrlAddEnabled
+            _DebugTrace_ExplorerHeader("column_width_cache_invalidated"
+                , "cause=baseline_target_changed action=cleared epoch=" . epoch . " refreshId=" . state.refreshId
+                . " hwnd=" . discardedSnapshot.hwnd . " ctrlHwnd=" . discardedSnapshot.ctrlHwnd, False, tick, True)
+    }
     if IsObject(target)
         state.target := target
     Critical, %priorCritical%
-    if IsObject(target)
+    if (k_debugTraceExplorerCtrlAddEnabled && (IsObject(target)
+        || InStr(ctrlNN, "SysListView32", True) || InStr(ctrlNN, "DirectUIHWND", True) || InStr(ctrlNN, "SysHeader32", True)))
         _DebugTrace_ExplorerHeader("column_width_baseline"
-            , "hwnd=" . hwnd . " reused=" . IsObject(before) . " epoch=" . epoch, True, tick)
+            , "hwnd=" . hwnd . " ctrlHwnd=" . (IsObject(target) ? target.ctrlHwnd : 0)
+            . " ctrlNN=[" . ctrlNN . "] reused=" . IsObject(before) . " reason=" . baselineReason
+            . " baselineTick=" . baselineTick . " epoch=" . epoch, True, tick, True)
     ; deferred transfers ownership to activation recovery; published avoids a duplicate seed.
-    return {before: before, deferred: False, epoch: epoch, published: False, target: target, tick: tick}
+    ; baselineReason is diagnostic only and never authorizes comparison or alignment.
+    return {baselineReason: baselineReason, before: before, deferred: False, epoch: epoch, published: False, target: target, tick: tick}
 }
 
 ; Capture one native report-view width snapshot without changing focus or columns.
@@ -16993,7 +17205,7 @@ AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 7
         return False
     }
 
-    _InvalidateColumnWidthCache()
+    _InvalidateColumnWidthCache(True, "native_auto_align")
     try {
         Loop, %columnCount% {
             columnIndex              := A_Index - 1
@@ -17442,7 +17654,7 @@ SendCtrlNumpadAdd(syncPassCount := 6, guardRequestId := 0, guardQuietMs := 0, gu
     if (!targetWindowId)
         return false
 
-    _InvalidateColumnWidthCache()
+    _InvalidateColumnWidthCache(True, "shortcut_auto_align")
     BeginBlockWheel()
     try {
         BeginBlockKeys()
@@ -24169,7 +24381,8 @@ MouseIsOverTaskbarBlank() {
     if !( GetKeyState("Wheeldown","P") || GetKeyState("Wheelup","P") || GetKeyState("LButton","P") || GetKeyState("RButton","P") || GetKeyState("MButton","P") )
         return False
 
-    MouseGetPos, mousePosX, mousePosY, windowUnderMouseId, controlUnderMouseHwnd, 2
+    ; Screen coordinates must match the taskbar rectangle; option 2 retains the control HWND.
+    _GetScreenMousePos(mousePosX, mousePosY, windowUnderMouseId, controlUnderMouseHwnd, 2)
     if (!windowUnderMouseId)
         return False
 
@@ -24194,8 +24407,12 @@ MouseIsOverTaskbarBlank() {
         return False
 
     WinGetPos, taskbarX, taskbarY, taskbarWidth, taskbarHeight, ahk_id %taskbarHwnd%
-    if (taskbarWidth <= 0 || taskbarHeight <= 0)
+    ; The taskbar finder can fall back to the primary taskbar; never sample it for an outside point.
+    if (taskbarWidth <= 0 || taskbarHeight <= 0
+     || mousePosX < taskbarX || mousePosX >= taskbarX + taskbarWidth
+     || mousePosY < taskbarY || mousePosY >= taskbarY + taskbarHeight) {
         return False
+    }
 
     ; Keep the uniformity sample inside the live taskbar rectangle rather than
     ; letting a click near its edge sample pixels from an adjacent window.
@@ -24235,6 +24452,11 @@ MouseIsOverTaskbarBlank() {
 ; 18     already moderately forgiving
 AreaLooksUniformFast(centerPosX, centerPosY, targetColor := "", sampleRadius := 2, tolerance := 18
     , sampleBoundsLeft := "", sampleBoundsTop := "", sampleBoundsRight := "", sampleBoundsBottom := "") {
+    ; Fractional or negative radii cannot describe a safely addressable pixel square.
+    if (sampleRadius < 0 || sampleRadius != Floor(sampleRadius)) {
+        return False
+    }
+
     ; Compute the width/height of the square sample region.
     sampleSize := (sampleRadius * 2) + 1
 
@@ -24262,8 +24484,12 @@ AreaLooksUniformFast(centerPosX, centerPosY, targetColor := "", sampleRadius := 
 
     sampleWidth  := sampleRight  - sampleLeft
     sampleHeight := sampleBottom - sampleTop
-    if (sampleSize > sampleWidth || sampleSize > sampleHeight)
+    ; A nearest-monitor fallback or stale caller bounds must not relocate an outside point.
+    if (sampleSize < 1 || sampleSize > sampleWidth || sampleSize > sampleHeight
+     || centerPosX < sampleLeft || centerPosX >= sampleRight
+     || centerPosY < sampleTop || centerPosY >= sampleBottom) {
         return False
+    }
 
     ; Move a top-edge taskbar capture farther into the taskbar so its border
     ; pixels do not reject an otherwise uniform blank taskbar area.
@@ -24279,6 +24505,28 @@ AreaLooksUniformFast(centerPosX, centerPosY, targetColor := "", sampleRadius := 
         initSamplePosY := sampleTop
     else if ((initSamplePosY + sampleSize) > sampleBottom)
         initSamplePosY := sampleBottom - sampleSize
+
+    ; Validate reference coordinates before allocating native bitmap resources.
+    ; Each 32-bit pixel has four bytes, including the unused alpha byte.
+    rowStride := sampleSize * 4
+    pixelByteCount := rowStride * sampleSize
+    if (targetColor = "") {
+        referenceCol := centerPosX - initSamplePosX
+        referenceRow := centerPosY - initSamplePosY
+        ; Preserve the deliberate inward taskbar shift's interior-row reference.
+        if (referenceRow < 0) {
+            referenceRow := Floor(sampleSize / 2)
+        }
+        if (referenceCol < 0 || referenceCol >= sampleSize
+         || referenceRow < 0 || referenceRow >= sampleSize
+         || referenceCol != Floor(referenceCol) || referenceRow != Floor(referenceRow)) {
+            return False
+        }
+        centerOffset := (referenceRow * rowStride) + (referenceCol * 4)
+        if (centerOffset < 0 || centerOffset + 2 >= pixelByteCount) {
+            return False
+        }
+    }
 
     ; Get a DC for the full screen.
     screenDc := DllCall("user32\GetDC", "Ptr", 0, "Ptr")
@@ -24327,81 +24575,69 @@ AreaLooksUniformFast(centerPosX, centerPosY, targetColor := "", sampleRadius := 
 
     oldBitmap := DllCall("gdi32\SelectObject", "Ptr", memoryDc, "Ptr", dibBitmap, "Ptr")
 
-    ; Copy the sample square from the screen into the memory bitmap.
-    copySucceeded := DllCall("gdi32\BitBlt"
-        , "Ptr", memoryDc
-        , "Int", 0
-        , "Int", 0
-        , "Int", sampleSize
-        , "Int", sampleSize
-        , "Ptr", screenDc
-        , "Int", initSamplePosX
-        , "Int", initSamplePosY
-        , "UInt", 0x00CC0020) ; SRCCOPY
+    try {
+        ; Copy the sample square from the screen into the memory bitmap.
+        copySucceeded := DllCall("gdi32\BitBlt"
+            , "Ptr", memoryDc
+            , "Int", 0
+            , "Int", 0
+            , "Int", sampleSize
+            , "Int", sampleSize
+            , "Ptr", screenDc
+            , "Int", initSamplePosX
+            , "Int", initSamplePosY
+            , "UInt", 0x00CC0020) ; SRCCOPY
 
-    if (!copySucceeded) {
+        if (!copySucceeded) {
+            return False
+        }
+
+        ; Reference coordinates and byte bounds were checked before bitmap allocation.
+        if (targetColor = "") {
+            targetBlue   := NumGet(pixelBuffer + 0, centerOffset + 0, "UChar")
+            targetGreen  := NumGet(pixelBuffer + 0, centerOffset + 1, "UChar")
+            targetRed    := NumGet(pixelBuffer + 0, centerOffset + 2, "UChar")
+        } else {
+            ; Otherwise use the caller-provided RGB target color.
+            targetRed    := (targetColor >> 16) & 0xFF
+            targetGreen  := (targetColor >> 8) & 0xFF
+            targetBlue   := targetColor & 0xFF
+        }
+
+        ; Compare every sampled pixel against the chosen reference color.
+        Loop, %sampleSize%
+        {
+            rowIdx := A_Index - 1
+
+            Loop, %sampleSize%
+            {
+                colIdx      := A_Index - 1
+                pixelOffset := (rowIdx * rowStride) + (colIdx * 4)
+                ; Cover all three channel reads, including the final red-channel byte.
+                if (rowIdx < 0 || rowIdx >= sampleSize || colIdx < 0 || colIdx >= sampleSize
+                 || pixelOffset < 0 || pixelOffset + 2 >= pixelByteCount) {
+                    return False
+                }
+
+                blueValue   := NumGet(pixelBuffer + 0, pixelOffset + 0, "UChar")
+                greenValue  := NumGet(pixelBuffer + 0, pixelOffset + 1, "UChar")
+                redValue    := NumGet(pixelBuffer + 0, pixelOffset + 2, "UChar")
+
+                if (Abs(redValue - targetRed) > tolerance
+                 || Abs(greenValue - targetGreen) > tolerance
+                 || Abs(blueValue - targetBlue) > tolerance) {
+                    return False
+                }
+            }
+        }
+
+        return True
+    } finally {
         DllCall("gdi32\SelectObject", "Ptr", memoryDc, "Ptr", oldBitmap)
         DllCall("gdi32\DeleteObject", "Ptr", dibBitmap)
         DllCall("gdi32\DeleteDC", "Ptr", memoryDc)
         DllCall("user32\ReleaseDC", "Ptr", 0, "Ptr", screenDc)
-        return False
     }
-
-    ; Each pixel is 4 bytes (BGRA).
-    rowStride := sampleSize * 4
-
-    ; If no target color was provided, use the requested point as the reference.
-    ; Its offset changes when the capture square is shifted away from an edge.
-    if (targetColor = "") {
-        referenceCol := centerPosX - initSamplePosX
-        referenceRow := centerPosY - initSamplePosY
-        ; The downward shift can place the pointer above the capture, so use
-        ; the sample's middle row as its stable interior color reference.
-        if (referenceRow < 0)
-            referenceRow := Floor(sampleSize / 2)
-        centerOffset := (referenceRow * rowStride) + (referenceCol * 4)
-        targetBlue   := NumGet(pixelBuffer + 0, centerOffset + 0, "UChar")
-        targetGreen  := NumGet(pixelBuffer + 0, centerOffset + 1, "UChar")
-        targetRed    := NumGet(pixelBuffer + 0, centerOffset + 2, "UChar")
-    } else {
-        ; Otherwise use the caller-provided RGB target color.
-        targetRed    := (targetColor >> 16) & 0xFF
-        targetGreen  := (targetColor >> 8) & 0xFF
-        targetBlue   := targetColor & 0xFF
-    }
-
-    ; Compare every sampled pixel against the chosen reference color.
-    Loop, %sampleSize%
-    {
-        rowIndex := A_Index - 1
-
-        Loop, %sampleSize%
-        {
-            colIndex    := A_Index - 1
-            pixelOffset := (rowIndex * rowStride) + (colIndex * 4)
-
-            blueValue   := NumGet(pixelBuffer + 0, pixelOffset + 0, "UChar")
-            greenValue  := NumGet(pixelBuffer + 0, pixelOffset + 1, "UChar")
-            redValue    := NumGet(pixelBuffer + 0, pixelOffset + 2, "UChar")
-
-            if (Abs(redValue - targetRed) > tolerance
-             || Abs(greenValue - targetGreen) > tolerance
-             || Abs(blueValue - targetBlue) > tolerance) {
-                DllCall("gdi32\SelectObject", "Ptr", memoryDc, "Ptr", oldBitmap)
-                DllCall("gdi32\DeleteObject", "Ptr", dibBitmap)
-                DllCall("gdi32\DeleteDC", "Ptr", memoryDc)
-                DllCall("user32\ReleaseDC", "Ptr", 0, "Ptr", screenDc)
-                return False
-            }
-        }
-    }
-
-    DllCall("gdi32\SelectObject", "Ptr", memoryDc, "Ptr", oldBitmap)
-    DllCall("gdi32\DeleteObject", "Ptr", dibBitmap)
-    DllCall("gdi32\DeleteDC", "Ptr", memoryDc)
-    DllCall("user32\ReleaseDC", "Ptr", 0, "Ptr", screenDc)
-
-    return True
 }
 ; Use AreaLooksUniformFast9() when:
 ; faster, but more approximate
