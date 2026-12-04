@@ -708,98 +708,8 @@ Global k_postActivationLButtonTimeoutMs                      := 1000
 ; | Coordinates guarded header attempts and timer-verified readiness sends     |
 ; | before delegating each column adjustment to SendCtrlAdd().                 |
 ; +----------------------------------------------------------------------------+
-; True only for header-button requests. These requests may make a guarded send
-; before UIA and one final guarded send when UIA cannot prove readiness.
-Global explorerCtrlAddRequestAllowBestEffortSend             := False
-; True only for confirmed #32770 activation requests. If every folder-identity
-; backend returns empty, Details mode plus visible UIA content may authorize alignment.
-Global explorerCtrlAddRequestAllowPathlessContentReady       := False
-; Class of the Explorer or file-dialog window that owns the pending request.
-Global explorerCtrlAddRequestClass                           := ""
-; Latest tick at which the pending request may call SendCtrlAdd().
-Global explorerCtrlAddRequestDeadlineTick                    := 0
-; True after CabinetWClass proves Details mode for this request. Later retries
-; reuse only this positive result while still resolving current UIA content.
-Global explorerCtrlAddRequestDetailsConfirmed                := False
-; Diagnostic reason returned by the successful CabinetWClass Details check.
-Global explorerCtrlAddRequestDetailsReason                   := ""
-; True after a #32770 startup/navigation request aligned a confirmed Details
-; view before UIA exposed a visible item or recognized empty-folder message.
-Global explorerCtrlAddRequestDetailsOnlySendMade             := False
-; True until that request claims its one early Details-confirmed alignment.
-Global explorerCtrlAddRequestDetailsOnlySendPending          := False
-; Earliest tick when a startup or Refresh Details/content probe may begin.
-Global explorerCtrlAddRequestEarliestContentProbeTick        := 0
-; Shorter directory-path polling interval used during every changed-path
-; request's bounded fast-start window.
-Global explorerCtrlAddRequestFastPathPollIntervalMs          := 0
-; Tick when the current changed-path request's fast polling window ends.
-Global explorerCtrlAddRequestFastPathPollUntilTick           := 0
-; Top-level Explorer or file-dialog HWND that owns the pending request.
-Global explorerCtrlAddRequestHwnd                            := 0
-; Monotonic token incremented for every request so an earlier timer
-; callback exits when a newer navigation request supersedes it.
-Global explorerCtrlAddRequestId                              := 0
-; Directory reported before a path-changing navigation click. The timer requires
-; GetExplorerPath() to return a different nonempty directory before sampling UIA.
-Global explorerCtrlAddRequestInitialPath                     := ""
-; Directory source that most recently succeeded for this request. A #32770 timer
-; retries that source first instead of repeating a known-failing native/message probe.
-Global explorerCtrlAddRequestLocationResolver                := ""
-; Last Explorer NavigateComplete2 generation consumed by this request's PIDL
-; read. A newer generation wakes changed-path checking without periodic COM reads.
-Global explorerCtrlAddRequestNavigationGeneration            := 0
-; Next watchdog tick when an event-backed Explorer request may re-read its PIDL
-; even if Explorer's navigation event was missed.
-Global explorerCtrlAddRequestNextNavigationFallbackTick      := 0
-; True after GetExplorerPath() confirms that the pending path-changing request
-; reached a different directory from explorerCtrlAddRequestInitialPath.
-Global explorerCtrlAddRequestPathChangeConfirmed             := False
-; True after a permitted #32770 activation could not obtain a path and switched
-; to its bounded Details-mode plus visible-content readiness proof.
-Global explorerCtrlAddRequestPathlessContentFallbackActive   := False
-; True until a path-changing header request makes its one pre-UIA alignment.
-; UIA still runs afterward so a verified send can correct a rebuilt file view.
-Global explorerCtrlAddRequestPreProbeSendPending             := False
-; Request-scoped #32770 native file-panel HWND/ClassNN hint. Every retry
-; revalidates it and resolves a fresh UIA element; no UIA object is retained.
-Global explorerCtrlAddRequestPreferredTarget                 := ""
-; Latest startup directory sample, retained after confirmation across UIA retries
-; for final pre-send validation.
-Global explorerCtrlAddRequestPreviousPath                    := ""
-; Whether this request must prove a directory change before adjusting columns.
-; Refresh requests leave this false because Refresh keeps the same directory.
-Global explorerCtrlAddRequestRequirePathChange               := False
-; Whether this request must observe the same nonempty directory twice before
-; authorizing its Details/content result. Startup Explorer/file-dialog requests
-; use this condition.
-Global explorerCtrlAddRequestRequireStablePath               := False
-; Keyboard navigation requires a reported destination path even in file dialogs.
-Global explorerCtrlAddRequestRequireStrictPathChange         := False
-; False only for header-navigation requests, whose completed column adjustment
-; must not restore a previously focused SysTreeView32 control.
-Global explorerCtrlAddRequestRestoreTreeFocus                := True
-; Tick when the current request was published, used only to report elapsed
-; request timing in the buffered Explorer CtrlAdd trace.
-Global explorerCtrlAddRequestStartTick                       := 0
-; Focused source control captured for a tree click; SendCtrlAdd restores it
-; after adjusting the Details columns when it is still appropriate.
-Global explorerCtrlAddRequestSourceCtrlNN                    := ""
-; True after a startup request observes the same nonempty directory twice.
-Global explorerCtrlAddRequestStablePathConfirmed             := False
-; Number of consecutive startup samples returning the same nonempty directory.
-Global explorerCtrlAddRequestStablePathHitCount              := 0
-; Counts repeated unchanged #32770 toolbar-path samples before one trace-only
-; comparison with the dialog's native folder-path sources.
-Global explorerCtrlAddRequestToolbarBaselineUnchangedHits    := 0
-; Prevents repeated native-path comparisons for the same unchanged toolbar
-; baseline; this exists only to keep diagnostic tracing bounded per request.
-Global explorerCtrlAddRequestToolbarBaselineCrosscheckMade   := False
-; True only while an event-backed changed-path request is sleeping until either
-; NavigateComplete2 or its low-frequency watchdog wakes the readiness timer.
-Global explorerCtrlAddRequestWaitingForNavigationEvent       := False
-; True when the current CabinetWClass request has a connected Explorer event sink.
-Global explorerCtrlAddRequestUsesNavigationEvents            := False
+; Request fields and their comments live in _CreateExplorerCtrlAddRequest().
+; _ExplorerCtrlAddState() privately retains them between readiness callbacks.
 ; +----------------------------------------------------------------------------+
 ; | Explorer Navigation Observer State                                         |
 ; | Retains per-window COM event sinks and the navigation generations consumed |
@@ -879,8 +789,8 @@ Global k_debugTraceCtrlDPasteFile                            := A_ScriptDir . "\
 Global k_debugTraceDesktopIconFadeEnabled                    := False
 ; Stores desktop-icon fade setup timings beside the script for direct inspection.
 Global k_debugTraceDesktopIconFadeFile                       := A_ScriptDir . "\AutoCorrect_DesktopIconFadeTrace.log"
-; Before _RequestExplorerCtrlAdd() overwrites the shared explorerCtrlAddRequest*
-; values with a new request, it saves this flag. If the prior request was still open,
+; Before _RequestExplorerCtrlAdd() replaces the privately retained request, it
+; saves this flag. If the prior request was still open,
 ; it then records request_superseded for that prior request, so its unfinished work
 ; is explicitly documented
 Global debugTraceExplorerCtrlAddRequestOpen                  := False
@@ -3522,7 +3432,7 @@ OnWinActiveChange(hWinEventHook, vEvent, hWnd)
         }
         ; Give a newly tracked Everything window its native sizing/retry route before ordinary alignment fallback.
         else if (isFirstTrackedActivation && vWinProc == "Everything.exe") {
-            ; Allow more startup time; newer results-update requests can replace this retry.
+            ; Keep the shared busy guard through the single 100 ms startup retry.
             _TryAutoFitEverythingResultsColumnsWithRetry(hWnd, 100)
         ; Otherwise, align normally only when taskbar placement did not already handle this activation.
         } else if (!taskbarExplorerMoveMade) {
@@ -11262,20 +11172,21 @@ _DebugTrace_FlushLButtonResizeSync() {
 ; Add one timestamped event to the low-overhead Explorer CtrlAdd trace. Events
 ; remain in memory until a terminal outcome or the safety limit requests a flush.
 _DebugTrace_ExplorerCtrlAdd(eventName, details := "", flushNow := False, requestId := "", deferFlush := False, preserveCritical := False) {
-    global explorerCtrlAddRequestId
     global debugTraceExplorerCtrlAddRequestOpen
     global explorerCtrlAddTraceBuffer
     global k_debugTraceExplorerCtrlAddEnabled
     global k_explorerCtrlAddTraceBufferChars
+    ; Keep a local reference to the private owner; current always names the latest request.
+    requestOwner := _ExplorerCtrlAddState()
 
     static sessionHeaderWritten := False
 
     if (requestId = "")
-        requestId := explorerCtrlAddRequestId
+        requestId := requestOwner.current.id
 
     ; Track whether the current request has produced a terminal trace record so
     ; its replacement can be logged as debouncing rather than disappearing.
-    if (requestId = explorerCtrlAddRequestId) {
+    if (requestId = requestOwner.current.id) {
         if (eventName = "request_started")
             debugTraceExplorerCtrlAddRequestOpen := True
         else if (eventName = "request_aborted"
@@ -11472,11 +11383,12 @@ _TraceExplorerShiftClickState(eventName, details := "") {
 ; request. The short Critical section prevents a newer request from being
 ; published between this validation and the one-shot timer update.
 _ScheduleExplorerCtrlAddRetry(requestId, delayMs) {
-    global explorerCtrlAddRequestId
+    ; Keep a local reference to the private owner; current always names the latest request.
+    requestOwner := _ExplorerCtrlAddState()
 
     delayMs := Max(1, delayMs)
     Critical, On
-    requestIsCurrent := (requestId = explorerCtrlAddRequestId)
+    requestIsCurrent := (requestId = requestOwner.current.id)
     if requestIsCurrent
         SetTimer, RunExplorerCtrlAddWhenReady, % -delayMs
     Critical, Off
@@ -11484,7 +11396,7 @@ _ScheduleExplorerCtrlAddRetry(requestId, delayMs) {
     if !requestIsCurrent {
         _DebugTrace_ExplorerCtrlAdd("request_aborted"
             , "reason=superseded_before_retry_schedule currentRequestId="
-            . explorerCtrlAddRequestId, True, requestId)
+            . requestOwner.current.id, True, requestId)
     }
 
     return requestIsCurrent
@@ -11605,22 +11517,20 @@ _EnsureExplorerNavigationObserver(shellWin, hwnd, activeTabHwnd) {
 ; just before this call, run immediately instead of overwriting that wake-up with
 ; the watchdog delay.
 _ScheduleExplorerCtrlAddNavigationWait(requestId, delayMs) {
-    global explorerCtrlAddRequestHwnd
-    global explorerCtrlAddRequestId
-    global explorerCtrlAddRequestNavigationGeneration
-    global explorerCtrlAddRequestWaitingForNavigationEvent
     global explorerNavigationStates
+    ; Keep a local reference to the private owner; current always names the latest request.
+    requestOwner := _ExplorerCtrlAddState()
 
     delayMs := Max(1, delayMs)
     Critical, On
-    requestIsCurrent := (requestId = explorerCtrlAddRequestId)
+    requestIsCurrent := (requestId = requestOwner.current.id)
     if requestIsCurrent {
-        targetHwnd := explorerCtrlAddRequestHwnd
+        targetHwnd := requestOwner.current.hwnd
         currentGeneration := explorerNavigationStates.HasKey(targetHwnd)
             ? explorerNavigationStates[targetHwnd].generation
             : 0
-        eventPending                                    := currentGeneration != explorerCtrlAddRequestNavigationGeneration
-        explorerCtrlAddRequestWaitingForNavigationEvent := !eventPending
+        eventPending                                    := currentGeneration != requestOwner.current.navigationGeneration
+        requestOwner.current.waitingForNavigationEvent := !eventPending
         effectiveDelayMs                                := eventPending ? 1 : delayMs
         SetTimer, RunExplorerCtrlAddWhenReady, % -effectiveDelayMs
     }
@@ -11629,7 +11539,7 @@ _ScheduleExplorerCtrlAddNavigationWait(requestId, delayMs) {
     if !requestIsCurrent {
         _DebugTrace_ExplorerCtrlAdd("request_aborted"
             , "reason=superseded_before_navigation_wait currentRequestId="
-            . explorerCtrlAddRequestId, True, requestId)
+            . requestOwner.current.id, True, requestId)
     }
     return requestIsCurrent
 }
@@ -11682,20 +11592,10 @@ _TryGetExplorerNavigationEventPath(hwnd, previousGeneration, ByRef eventGenerati
 ; Same-window non-path events remain trace-only for the alignment request.
 ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
     global columnAutoAlignBlockFolder, disableSendCtrlHwnd
-    global explorerCtrlAddRequestAllowBestEffortSend
-    global explorerCtrlAddRequestClass
-    global explorerCtrlAddRequestDeadlineTick
-    global explorerCtrlAddRequestEarliestContentProbeTick
-    global explorerCtrlAddRequestHwnd
-    global explorerCtrlAddRequestId
-    global explorerCtrlAddRequestNavigationGeneration
-    global explorerCtrlAddRequestRequirePathChange
-    global explorerCtrlAddRequestRequireStablePath
-    global explorerCtrlAddRequestStartTick
-    global explorerCtrlAddRequestUsesNavigationEvents
-    global explorerCtrlAddRequestWaitingForNavigationEvent
     global explorerNavigationObservers
     global explorerNavigationStates
+    ; Keep a local reference to the private owner; current always names the latest request.
+    requestOwner := _ExplorerCtrlAddState()
 
     eventDispatchPtr := 0
     try
@@ -11747,8 +11647,8 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
     ; Retain the existing last-resort wake-up for builds that expose neither
     ; dispatch identity nor HWND; never use this fallback to accept url.
     ; Use the pending request's host only as a last-resort wake target, without treating its URL as proven.
-    if (!eventHwnd && explorerCtrlAddRequestUsesNavigationEvents && explorerCtrlAddRequestClass == "CabinetWClass")
-        eventHwnd := explorerCtrlAddRequestHwnd
+    if (!eventHwnd && requestOwner.current.usesNavigationEvents && requestOwner.current.windowClass == "CabinetWClass")
+        eventHwnd := requestOwner.current.hwnd
     ; Stop an unidentified host before updating navigation generations or request state.
     if (!eventHwnd)
         return
@@ -11760,12 +11660,12 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
         _RequestColumnWidthRefresh(eventHwnd, 0, "navigation", True)
     }
 
-    candidateRequestId := explorerCtrlAddRequestId
+    candidateRequestId := requestOwner.current.id
     candidateEligible  := observerMatched && observerActiveTabHwnd
-                        && explorerCtrlAddRequestUsesNavigationEvents
-                        && explorerCtrlAddRequestRequirePathChange
-                        && explorerCtrlAddRequestClass == "CabinetWClass"
-                        && explorerCtrlAddRequestHwnd = eventHwnd
+                        && requestOwner.current.usesNavigationEvents
+                        && requestOwner.current.requirePathChange
+                        && requestOwner.current.windowClass == "CabinetWClass"
+                        && requestOwner.current.hwnd = eventHwnd
     eventPath := candidateEligible ? _NormalizeExplorerNavigationUrl(url) : ""
 
     Critical, On
@@ -11776,11 +11676,11 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
     navigationState.generation += 1
     eventGeneration := navigationState.generation
     acceptEventPath := eventPath != ""
-                    && candidateRequestId = explorerCtrlAddRequestId
-                    && explorerCtrlAddRequestUsesNavigationEvents
-                    && explorerCtrlAddRequestRequirePathChange
-                    && explorerCtrlAddRequestClass == "CabinetWClass"
-                    && explorerCtrlAddRequestHwnd = eventHwnd
+                    && candidateRequestId = requestOwner.current.id
+                    && requestOwner.current.usesNavigationEvents
+                    && requestOwner.current.requirePathChange
+                    && requestOwner.current.windowClass == "CabinetWClass"
+                    && requestOwner.current.hwnd = eventHwnd
     ; Store the event URL only after dispatch/tab/request checks prove it belongs to the current request.
     if acceptEventPath {
         navigationState.eventPath := eventPath
@@ -11788,35 +11688,35 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
         navigationState.eventPathGeneration := eventGeneration
     }
     explorerNavigationStates[eventHwnd] := navigationState
-    wakePathRequest := explorerCtrlAddRequestUsesNavigationEvents
-                    && explorerCtrlAddRequestWaitingForNavigationEvent
-                    && explorerCtrlAddRequestClass == "CabinetWClass"
-                    && explorerCtrlAddRequestHwnd = eventHwnd
-                    && eventGeneration != explorerCtrlAddRequestNavigationGeneration
+    wakePathRequest := requestOwner.current.usesNavigationEvents
+                    && requestOwner.current.waitingForNavigationEvent
+                    && requestOwner.current.windowClass == "CabinetWClass"
+                    && requestOwner.current.hwnd = eventHwnd
+                    && eventGeneration != requestOwner.current.navigationGeneration
     ; Wake a matching waiting request only after a newer navigation generation has been recorded.
     if wakePathRequest {
-        explorerCtrlAddRequestWaitingForNavigationEvent := False
+        requestOwner.current.waitingForNavigationEvent := False
         SetTimer, RunExplorerCtrlAddWhenReady, -1
     }
-    traceMatchingRequest := explorerCtrlAddRequestClass == "CabinetWClass" && explorerCtrlAddRequestHwnd = eventHwnd
+    traceMatchingRequest := requestOwner.current.windowClass == "CabinetWClass" && requestOwner.current.hwnd = eventHwnd
     ; Capture matching-request diagnostic fields while request state is protected from replacement.
     if traceMatchingRequest {
-        traceRequestId := explorerCtrlAddRequestId
-        traceRequestAgeMs := explorerCtrlAddRequestStartTick ? A_TickCount - explorerCtrlAddRequestStartTick : -1
-        traceContentGateRemainingMs := explorerCtrlAddRequestEarliestContentProbeTick > A_TickCount
-            ? explorerCtrlAddRequestEarliestContentProbeTick - A_TickCount
+        traceRequestId := requestOwner.current.id
+        traceRequestAgeMs := requestOwner.current.startTick ? A_TickCount - requestOwner.current.startTick : -1
+        traceContentGateRemainingMs := requestOwner.current.earliestContentProbeTick > A_TickCount
+            ? requestOwner.current.earliestContentProbeTick - A_TickCount
             : 0
-        traceDeadlineRemainingMs := explorerCtrlAddRequestDeadlineTick > A_TickCount
-            ? explorerCtrlAddRequestDeadlineTick - A_TickCount
+        traceDeadlineRemainingMs := requestOwner.current.deadlineTick > A_TickCount
+            ? requestOwner.current.deadlineTick - A_TickCount
             : 0
-        traceWithinDeadline := A_TickCount <= explorerCtrlAddRequestDeadlineTick
-        traceIsRefresh := !explorerCtrlAddRequestRequirePathChange
-                        && !explorerCtrlAddRequestRequireStablePath
-                        && !explorerCtrlAddRequestAllowBestEffortSend
-                        && explorerCtrlAddRequestEarliestContentProbeTick > explorerCtrlAddRequestStartTick
-        traceRequestKind := explorerCtrlAddRequestRequirePathChange
+        traceWithinDeadline := A_TickCount <= requestOwner.current.deadlineTick
+        traceIsRefresh := !requestOwner.current.requirePathChange
+                        && !requestOwner.current.requireStablePath
+                        && !requestOwner.current.allowBestEffortSend
+                        && requestOwner.current.earliestContentProbeTick > requestOwner.current.startTick
+        traceRequestKind := requestOwner.current.requirePathChange
             ? "path_change"
-            : (explorerCtrlAddRequestRequireStablePath
+            : (requestOwner.current.requireStablePath
                 ? "startup"
                 : (traceIsRefresh ? "refresh" : "other"))
     }
@@ -11841,12 +11741,12 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
 ; #32770 source preference. The request-ID check prevents a slow stale probe from
 ; publishing its resolver into a newer navigation request.
 _GetExplorerCtrlAddRequestPath(targetHwnd, windowClass, requestId, ByRef requestIsCurrent) {
-    global explorerCtrlAddRequestId
-    global explorerCtrlAddRequestLocationResolver
+    ; Keep a local reference to the private owner; current always names the latest request.
+    requestOwner := _ExplorerCtrlAddState()
 
     ; Include observer setup and cleanup in the complete resolver-call duration.
     pathCallStartTick := A_TickCount
-    preferredResolver := explorerCtrlAddRequestLocationResolver
+    preferredResolver := requestOwner.current.locationResolver
     if (windowClass == "#32770") {
         location    := _ResolveDialogFolderLocation(targetHwnd, preferredResolver, requestId)
         currentPath := location.path
@@ -11863,9 +11763,9 @@ _GetExplorerCtrlAddRequestPath(targetHwnd, windowClass, requestId, ByRef request
         . " elapsedMs=" . pathCallElapsedMs . " found=" . (currentPath != "")
         , False, requestId)
     Critical, On
-    requestIsCurrent := (requestId = explorerCtrlAddRequestId)
+    requestIsCurrent := (requestId = requestOwner.current.id)
     if (requestIsCurrent && resolver != "")
-        explorerCtrlAddRequestLocationResolver := resolver
+        requestOwner.current.locationResolver := resolver
     Critical, Off
 
     return currentPath
@@ -11903,6 +11803,112 @@ _DebugTrace_RecordDialogToolbarBaselineCrosscheck(hwndDlg, initialPath, toolbarP
         . " dialogIdListChanged=" . !!dialogIdListChanged
         , False, traceRequestId)
 }
+; Construct one private Explorer request with its documented initial values.
+_CreateExplorerCtrlAddRequest() {
+    request := {}
+    ; True only for header-button requests. These requests may make a guarded send
+    ; before UIA and one final guarded send when UIA cannot prove readiness.
+    request.allowBestEffortSend                  := False
+    ; True only for confirmed #32770 activation requests. If every folder-identity
+    ; backend returns empty, Details mode plus visible UIA content may authorize alignment.
+    request.allowPathlessContentReady            := False
+    ; Latest tick at which the pending request may call SendCtrlAdd().
+    request.deadlineTick                         := 0
+    ; True after CabinetWClass proves Details mode for this request. Later retries
+    ; reuse only this positive result while still resolving current UIA content.
+    request.detailsConfirmed                     := False
+    ; True after a #32770 startup/navigation request aligned a confirmed Details
+    ; view before UIA exposed a visible item or recognized empty-folder message.
+    request.detailsOnlySendMade                  := False
+    ; True until that request claims its one early Details-confirmed alignment.
+    request.detailsOnlySendPending               := False
+    ; Diagnostic reason returned by the successful CabinetWClass Details check.
+    request.detailsReason                        := ""
+    ; Earliest tick when a startup or Refresh Details/content probe may begin.
+    request.earliestContentProbeTick             := 0
+    ; Shorter directory-path polling interval used during every changed-path
+    ; request's bounded fast-start window.
+    request.fastPathPollIntervalMs               := 0
+    ; Tick when the current changed-path request's fast polling window ends.
+    request.fastPathPollUntilTick                := 0
+    ; Top-level Explorer or file-dialog HWND that owns the pending request.
+    request.hwnd                                 := 0
+    ; Monotonic token incremented for every request so an earlier timer
+    ; callback exits when a newer navigation request supersedes it.
+    request.id                                   := 0
+    ; Directory reported before a path-changing navigation click. The timer requires
+    ; GetExplorerPath() to return a different nonempty directory before sampling UIA.
+    request.initialPath                          := ""
+    ; Directory source that most recently succeeded for this request. A #32770 timer
+    ; retries that source first instead of repeating a known-failing native/message probe.
+    request.locationResolver                     := ""
+    ; Last Explorer NavigateComplete2 generation consumed by this request's PIDL
+    ; read. A newer generation wakes changed-path checking without periodic COM reads.
+    request.navigationGeneration                 := 0
+    ; Next watchdog tick when an event-backed Explorer request may re-read its PIDL
+    ; even if Explorer's navigation event was missed.
+    request.nextNavigationFallbackTick           := 0
+    ; True after GetExplorerPath() confirms that the pending path-changing request
+    ; reached a different directory from request.initialPath.
+    request.pathChangeConfirmed                  := False
+    ; True after a permitted #32770 activation could not obtain a path and switched
+    ; to its bounded Details-mode plus visible-content readiness proof.
+    request.pathlessContentFallbackActive        := False
+    ; Request-scoped #32770 native file-panel HWND/ClassNN hint. Every retry
+    ; revalidates it and resolves a fresh UIA element; no UIA object is retained.
+    request.preferredTarget                      := ""
+    ; True until a path-changing header request makes its one pre-UIA alignment.
+    ; UIA still runs afterward so a verified send can correct a rebuilt file view.
+    request.preProbeSendPending                  := False
+    ; Latest startup directory sample, retained after confirmation across UIA retries
+    ; for final pre-send validation.
+    request.previousPath                         := ""
+    ; Whether this request must prove a directory change before adjusting columns.
+    ; Refresh requests leave this false because Refresh keeps the same directory.
+    request.requirePathChange                    := False
+    ; Whether this request must observe the same nonempty directory twice before
+    ; authorizing its Details/content result. Startup Explorer/file-dialog requests
+    ; use this condition.
+    request.requireStablePath                    := False
+    ; Keyboard navigation requires a reported destination path even in file dialogs.
+    request.requireStrictPathChange              := False
+    ; False only for header-navigation requests, whose completed column adjustment
+    ; must not restore a previously focused SysTreeView32 control.
+    request.restoreTreeFocus                     := True
+    ; Focused source control captured for a tree click; SendCtrlAdd restores it
+    ; after adjusting the Details columns when it is still appropriate.
+    request.sourceCtrlNN                         := ""
+    ; True after a startup request observes the same nonempty directory twice.
+    request.stablePathConfirmed                  := False
+    ; Number of consecutive startup samples returning the same nonempty directory.
+    request.stablePathHitCount                   := 0
+    ; Tick when the current request was published, used only to report elapsed
+    ; request timing in the buffered Explorer CtrlAdd trace.
+    request.startTick                            := 0
+    ; Prevents repeated native-path comparisons for the same unchanged toolbar
+    ; baseline; this exists only to keep diagnostic tracing bounded per request.
+    request.toolbarBaselineCrosscheckMade        := False
+    ; Counts repeated unchanged #32770 toolbar-path samples before one trace-only
+    ; comparison with the dialog's native folder-path sources.
+    request.toolbarBaselineUnchangedHits         := 0
+    ; True when the current CabinetWClass request has a connected Explorer event sink.
+    request.usesNavigationEvents                 := False
+    ; True only while an event-backed changed-path request is sleeping until either
+    ; NavigateComplete2 or its low-frequency watchdog wakes the readiness timer.
+    request.waitingForNavigationEvent            := False
+    ; Class of the Explorer or file-dialog window that owns the pending request.
+    request.windowClass                          := ""
+    return request
+}
+
+; Retain the current request and a counter whose lifetime spans every request.
+_ExplorerCtrlAddState() {
+    ; current owns the retained request object; completed state remains available.
+    ; nextId increases on publication and is never reset between requests.
+    static owner := {current: _CreateExplorerCtrlAddRequest(), nextId: 0}
+    return owner
+}
+
 
 ; Start or replace one non-blocking Explorer CtrlAdd request for CabinetWClass
 ; or #32770. The single pending slot intentionally debounces these scenarios:
@@ -11932,49 +11938,17 @@ _DebugTrace_RecordDialogToolbarBaselineCrosscheck(hwndDlg, initialPath, toolbarP
 ; watchdog and every #32770 request retain polling. A newer call replaces the one
 ; pending request, and its request ID prevents stale callbacks from publishing.
 _RequestExplorerCtrlAdd(hwnd, windowClass, sourceCtrlNN := "", delayMs := 0, initialPath := "", requirePathChange := False, requireStablePath := False, minimumContentProbeDelayMs := 0, restoreTreeFocus := True, allowBestEffortSend := False, allowPathlessContentReady := False, requireStrictPathChange := False) {
-    global explorerCtrlAddRequestAllowBestEffortSend
-    global explorerCtrlAddRequestAllowPathlessContentReady
-    global explorerCtrlAddRequestClass
-    global explorerCtrlAddRequestDeadlineTick
-    global explorerCtrlAddRequestDetailsConfirmed
-    global explorerCtrlAddRequestDetailsReason
-    global explorerCtrlAddRequestDetailsOnlySendMade
-    global explorerCtrlAddRequestDetailsOnlySendPending
-    global explorerCtrlAddRequestEarliestContentProbeTick
-    global explorerCtrlAddRequestFastPathPollIntervalMs
-    global explorerCtrlAddRequestFastPathPollUntilTick
-    global explorerCtrlAddRequestHwnd
-    global explorerCtrlAddRequestId
-    global explorerCtrlAddRequestInitialPath
-    global explorerCtrlAddRequestLocationResolver
-    global explorerCtrlAddRequestNavigationGeneration
-    global explorerCtrlAddRequestNextNavigationFallbackTick
-    global explorerCtrlAddRequestPathChangeConfirmed
-    global explorerCtrlAddRequestPathlessContentFallbackActive
-    global explorerCtrlAddRequestPreProbeSendPending
-    global explorerCtrlAddRequestPreferredTarget
-    global explorerCtrlAddRequestPreviousPath
-    global explorerCtrlAddRequestRequirePathChange
-    global explorerCtrlAddRequestRequireStablePath
-    global explorerCtrlAddRequestRequireStrictPathChange
-    global explorerCtrlAddRequestRestoreTreeFocus
-    global explorerCtrlAddRequestStartTick
-    global explorerCtrlAddRequestSourceCtrlNN
-    global explorerCtrlAddRequestStablePathConfirmed
-    global explorerCtrlAddRequestStablePathHitCount
-    global explorerCtrlAddRequestToolbarBaselineUnchangedHits
-    global explorerCtrlAddRequestToolbarBaselineCrosscheckMade
     global debugTraceExplorerCtrlAddRequestOpen
-    global explorerCtrlAddRequestWaitingForNavigationEvent
-    global explorerCtrlAddRequestUsesNavigationEvents
     global k_explorerCtrlAddFastPathPollMs
     global k_explorerCtrlAddFastPathWindowMs
     global k_explorerCtrlAddNavigationFallbackMs
     global k_explorerCtrlAddPollMs
     global k_explorerCtrlAddTimeoutMs
     global k_newExplorerCtrlAddTimeoutMs
+    ; Keep a local reference to the private owner; current always names the latest request.
+    requestOwner := _ExplorerCtrlAddState()
 
-    activeRequestId := debugTraceExplorerCtrlAddRequestOpen ? explorerCtrlAddRequestId : 0
+    activeRequestId := debugTraceExplorerCtrlAddRequestOpen ? requestOwner.current.id : 0
     if (!hwnd || !(windowClass == "CabinetWClass" || windowClass == "#32770")) {
         _DebugTrace_ExplorerCtrlAdd("request_rejected"
             , "reason=invalid_window hwnd=" . hwnd . " class=[" . windowClass . "]"
@@ -12038,44 +12012,35 @@ _RequestExplorerCtrlAdd(hwnd, windowClass, sourceCtrlNN := "", delayMs := 0, ini
 
     ; Publish the complete single-slot request atomically. Assigning its ID last
     ; prevents a timer callback from pairing a new ID with partially replaced fields.
+    request := _CreateExplorerCtrlAddRequest()
     Critical, On
-    supersededRequestId                                 := explorerCtrlAddRequestId
+    supersededRequestId                                 := requestOwner.current.id
     supersededRequestPending                            := debugTraceExplorerCtrlAddRequestOpen
-    replacementRequestId                                := explorerCtrlAddRequestId + 1
-    explorerCtrlAddRequestAllowBestEffortSend           := allowBestEffortSend
-    explorerCtrlAddRequestAllowPathlessContentReady     := allowPathlessContentReady
-    explorerCtrlAddRequestClass                         := windowClass
-    explorerCtrlAddRequestDeadlineTick                  := requestDeadlineTick
-    explorerCtrlAddRequestDetailsConfirmed              := False
-    explorerCtrlAddRequestDetailsReason                 := ""
-    explorerCtrlAddRequestDetailsOnlySendMade           := False
-    explorerCtrlAddRequestDetailsOnlySendPending        := allowDetailsOnlySend
-    explorerCtrlAddRequestEarliestContentProbeTick      := requestEarliestContentProbeTick
-    explorerCtrlAddRequestFastPathPollIntervalMs        := requestFastPathPollIntervalMs
-    explorerCtrlAddRequestFastPathPollUntilTick         := requestFastPathPollUntilTick
-    explorerCtrlAddRequestHwnd                          := hwnd
-    explorerCtrlAddRequestInitialPath                   := initialPath
-    explorerCtrlAddRequestLocationResolver              := ""
-    explorerCtrlAddRequestNavigationGeneration          := requestNavigationGeneration
-    explorerCtrlAddRequestNextNavigationFallbackTick    := requestNextNavigationFallbackTick
-    explorerCtrlAddRequestPathChangeConfirmed           := !requirePathChange
-    explorerCtrlAddRequestPathlessContentFallbackActive := False
-    explorerCtrlAddRequestPreProbeSendPending           := allowBestEffortSend
-    explorerCtrlAddRequestPreferredTarget               := ""
-    explorerCtrlAddRequestPreviousPath                  := ""
-    explorerCtrlAddRequestRequirePathChange             := requirePathChange
-    explorerCtrlAddRequestRequireStablePath             := requireStablePath
-    explorerCtrlAddRequestRequireStrictPathChange       := requireStrictPathChange
-    explorerCtrlAddRequestRestoreTreeFocus              := restoreTreeFocus
-    explorerCtrlAddRequestStartTick                     := requestStartTick
-    explorerCtrlAddRequestSourceCtrlNN                  := sourceCtrlNN
-    explorerCtrlAddRequestStablePathConfirmed           := !requireStablePath
-    explorerCtrlAddRequestStablePathHitCount            := 0
-    explorerCtrlAddRequestToolbarBaselineUnchangedHits  := 0
-    explorerCtrlAddRequestToolbarBaselineCrosscheckMade := False
-    explorerCtrlAddRequestWaitingForNavigationEvent     := False
-    explorerCtrlAddRequestUsesNavigationEvents          := useNavigationEvents
-    explorerCtrlAddRequestId                            := replacementRequestId
+    replacementRequestId                                := ++requestOwner.nextId
+    request.allowBestEffortSend                  := allowBestEffortSend
+    request.allowPathlessContentReady            := allowPathlessContentReady
+    request.windowClass                          := windowClass
+    request.deadlineTick                         := requestDeadlineTick
+    request.detailsOnlySendPending               := allowDetailsOnlySend
+    request.earliestContentProbeTick             := requestEarliestContentProbeTick
+    request.fastPathPollIntervalMs               := requestFastPathPollIntervalMs
+    request.fastPathPollUntilTick                := requestFastPathPollUntilTick
+    request.hwnd                                 := hwnd
+    request.initialPath                          := initialPath
+    request.navigationGeneration                 := requestNavigationGeneration
+    request.nextNavigationFallbackTick           := requestNextNavigationFallbackTick
+    request.pathChangeConfirmed                  := !requirePathChange
+    request.preProbeSendPending                  := allowBestEffortSend
+    request.requirePathChange                    := requirePathChange
+    request.requireStablePath                    := requireStablePath
+    request.requireStrictPathChange              := requireStrictPathChange
+    request.restoreTreeFocus                     := restoreTreeFocus
+    request.startTick                            := requestStartTick
+    request.sourceCtrlNN                         := sourceCtrlNN
+    request.stablePathConfirmed                  := !requireStablePath
+    request.usesNavigationEvents                 := useNavigationEvents
+    request.id                                   := replacementRequestId
+    requestOwner.current := request
     Critical, Off
 
     ; This single request slot intentionally debounces competing navigation.
@@ -12124,10 +12089,11 @@ _RequestExplorerCtrlAdd(hwnd, windowClass, sourceCtrlNN := "", delayMs := 0, ini
 ; post-click path is unavailable. A nonempty unchanged path still must change.
 ; Refresh skips unverified sends and waits for its timed Details/content probe.
 _RequestHeaderNavigationCtrlAdd(hwnd, windowClass, initialPath := "", requirePathChange := False, minimumContentProbeDelayMs := 0) {
-    global explorerCtrlAddRequestId
     global debugTraceExplorerCtrlAddRequestOpen
+    ; Keep a local reference to the private owner; current always names the latest request.
+    requestOwner := _ExplorerCtrlAddState()
 
-    activeRequestId          := debugTraceExplorerCtrlAddRequestOpen ? explorerCtrlAddRequestId : 0
+    activeRequestId          := debugTraceExplorerCtrlAddRequestOpen ? requestOwner.current.id : 0
     headerWithoutBaseline      := requirePathChange && initialPath = ""
     effectiveRequirePathChange := requirePathChange && !headerWithoutBaseline
     headerKind                 := headerWithoutBaseline
@@ -12227,62 +12193,73 @@ _IsHeaderNavigationCtrlAddCandidate(controlType, controlName := "", localizedCon
 ; then call SendCtrlAdd() or schedule another bounded callback. No Sleep loop
 ; blocks the script while Explorer or a file dialog finishes navigation.
 RunExplorerCtrlAddWhenReady:
+    _RunExplorerCtrlAddWhenReady(_ExplorerCtrlAddState().current)
+Return
+
+; Retain this request object locally; newer work replaces only the owner reference.
+_RunExplorerCtrlAddWhenReady(request) {
+    requestOwner := _ExplorerCtrlAddState()
     ; Snapshot the published request before any synchronous path or UIA work.
-    ; A newer request changes explorerCtrlAddRequestId, which every slow step
+    ; A newer request changes requestOwner.current.id, which every slow step
     ; rechecks before it can reuse or update this captured request's state.
     Critical, On
+    ; A replacement between timer dispatch and worker entry must invalidate this object.
+    if (request.id != requestOwner.current.id) {
+        Critical, Off
+        return
+    }
     ; Copies the best-effort-send policy so this callback preserves the request's allowed recovery behavior.
-    requestAllowBestEffortSend        := explorerCtrlAddRequestAllowBestEffortSend
+    requestAllowBestEffortSend        := request.allowBestEffortSend
     ; Copies the pathless-content policy so readiness can be accepted without a confirmed folder path only when requested.
-    requestAllowPathlessContentReady  := explorerCtrlAddRequestAllowPathlessContentReady
+    requestAllowPathlessContentReady  := request.allowPathlessContentReady
     ; Copies the target window class so class-specific readiness and send behavior stays tied to this request.
-    requestWindowClass                := explorerCtrlAddRequestClass
+    requestWindowClass                := request.windowClass
     ; Copies the absolute timeout tick so this callback cannot extend the request's bounded lifetime.
-    requestDeadlineTick               := explorerCtrlAddRequestDeadlineTick
+    requestDeadlineTick               := request.deadlineTick
     ; Copies the Details-view confirmation so later probes can reuse established evidence instead of repeating work.
-    requestDetailsConfirmed           := explorerCtrlAddRequestDetailsConfirmed
+    requestDetailsConfirmed           := request.detailsConfirmed
     ; Copies the Details-view evidence description so later trace records retain the reason for the current state.
-    requestDetailsReason              := explorerCtrlAddRequestDetailsReason
+    requestDetailsReason              := request.detailsReason
     ; Copies whether the one permitted Details-only send occurred so this callback cannot send it twice.
-    requestDetailsOnlySendMade        := explorerCtrlAddRequestDetailsOnlySendMade
+    requestDetailsOnlySendMade        := request.detailsOnlySendMade
     ; Copies the pending Details-only-send flag so this callback knows whether that fallback remains available.
-    requestDetailsOnlySendPending     := explorerCtrlAddRequestDetailsOnlySendPending
+    requestDetailsOnlySendPending     := request.detailsOnlySendPending
     ; Copies the first allowed content-probe tick so content checks do not start before the configured delay.
-    requestEarliestContentProbeTick   := explorerCtrlAddRequestEarliestContentProbeTick
+    requestEarliestContentProbeTick   := request.earliestContentProbeTick
     ; Copies the fast-path polling interval so early retries use the cadence selected when the request was created.
-    requestFastPathPollMs             := explorerCtrlAddRequestFastPathPollIntervalMs
+    requestFastPathPollMs             := request.fastPathPollIntervalMs
     ; Copies the fast-path end tick so rapid polling stops after its intentionally short startup window.
-    requestFastPathUntilTick          := explorerCtrlAddRequestFastPathPollUntilTick
+    requestFastPathUntilTick          := request.fastPathPollUntilTick
     ; Copies the target window handle so every later operation applies only to the window that received the request.
-    requestTargetHwnd                 := explorerCtrlAddRequestHwnd
+    requestTargetHwnd                 := request.hwnd
     ; Copies the request identifier so this callback can reject itself if a newer request replaces it.
-    requestId                         := explorerCtrlAddRequestId
+    requestId                         := request.id
     ; Copies the original folder path so path-change checks compare against the request's baseline.
-    requestInitialPath                := explorerCtrlAddRequestInitialPath
+    requestInitialPath                := request.initialPath
     ; Copies the navigation-event generation so this callback can detect an event newer than the request's baseline.
-    requestNavigationGeneration       := explorerCtrlAddRequestNavigationGeneration
+    requestNavigationGeneration       := request.navigationGeneration
     ; Copies the next fallback-poll tick so native path checks supplement navigation events only at the scheduled time.
-    requestNextNavigationFallbackTick := explorerCtrlAddRequestNextNavigationFallbackTick
+    requestNextNavigationFallbackTick := request.nextNavigationFallbackTick
     ; Copies the pre-probe-send flag so the early send path is attempted once rather than on every callback.
-    requestPreProbeSendPending        := explorerCtrlAddRequestPreProbeSendPending
+    requestPreProbeSendPending        := request.preProbeSendPending
     ; Copies the preferred Items View target so resolver work continues from the request's previously selected control.
-    requestPreferredTarget            := explorerCtrlAddRequestPreferredTarget
+    requestPreferredTarget            := request.preferredTarget
     ; Copies the path-change requirement so sending remains blocked until navigation is proven when the request requires it.
-    requestRequiresPathChange         := explorerCtrlAddRequestRequirePathChange
+    requestRequiresPathChange         := request.requirePathChange
     ; Copies the stable-path requirement so sending waits for two matching startup samples when that guard is required.
-    requestRequiresStablePath         := explorerCtrlAddRequestRequireStablePath
+    requestRequiresStablePath         := request.requireStablePath
     ; Keep keyboard navigation gated on a reported destination path.
-    requestRequiresStrictPathChange   := explorerCtrlAddRequestRequireStrictPathChange
+    requestRequiresStrictPathChange   := request.requireStrictPathChange
     ; Copies the tree-focus restoration policy so a tree-originated request can return focus after alignment.
-    requestRestoreTreeFocus           := explorerCtrlAddRequestRestoreTreeFocus
+    requestRestoreTreeFocus           := request.restoreTreeFocus
     ; Copies the creation tick so elapsed-time trace values describe this request rather than this callback.
-    requestStartTick                  := explorerCtrlAddRequestStartTick
+    requestStartTick                  := request.startTick
     ; Copies the originating control name so source-specific behavior remains associated with the original input.
-    requestSourceCtrlNN               := explorerCtrlAddRequestSourceCtrlNN
+    requestSourceCtrlNN               := request.sourceCtrlNN
     ; Copies the navigation-event policy so this callback uses the same detection strategy chosen for the request.
-    requestUsesNavigationEvents       := explorerCtrlAddRequestUsesNavigationEvents
-    if (requestId = explorerCtrlAddRequestId)
-        explorerCtrlAddRequestWaitingForNavigationEvent := False
+    requestUsesNavigationEvents       := request.usesNavigationEvents
+    if (requestId = requestOwner.current.id)
+        request.waitingForNavigationEvent := False
     Critical, Off
     ; Track the independent startup-path gate: even when the current file view
     ; passes the Details/content probe, alignment must wait for a second timer
@@ -12293,8 +12270,8 @@ RunExplorerCtrlAddWhenReady:
     _DebugTrace_ExplorerCtrlAdd("timer_enter"
         , "elapsedMs=" . requestElapsedMs
         . " deadlineRemainingMs=" . (requestDeadlineTick - A_TickCount)
-        . " pathConfirmed=" . explorerCtrlAddRequestPathChangeConfirmed
-        . " stablePathConfirmed=" . explorerCtrlAddRequestStablePathConfirmed
+        . " pathConfirmed=" . request.pathChangeConfirmed
+        . " stablePathConfirmed=" . request.stablePathConfirmed
         . " navigationEvents=" . requestUsesNavigationEvents
         . " lbutton=" . GetKeyState("LButton", "P")
         , False, requestId)
@@ -12311,9 +12288,9 @@ RunExplorerCtrlAddWhenReady:
         Return
     }
 
-    if (requestId != explorerCtrlAddRequestId) {
+    if (requestId != requestOwner.current.id) {
         _DebugTrace_ExplorerCtrlAdd("request_aborted"
-            , "reason=superseded currentRequestId=" . explorerCtrlAddRequestId
+            , "reason=superseded currentRequestId=" . requestOwner.current.id
             , True, requestId)
         Return
     }
@@ -12345,8 +12322,8 @@ RunExplorerCtrlAddWhenReady:
     ; A startup request has no previous directory to compare. Require the same
     ; nonempty path on two timer samples before checking Details mode and UIA
     ; item/empty-result evidence.
-    if (requestRequiresStablePath && !explorerCtrlAddRequestStablePathConfirmed
-     && !explorerCtrlAddRequestPathlessContentFallbackActive) {
+    if (requestRequiresStablePath && !request.stablePathConfirmed
+     && !request.pathlessContentFallbackActive) {
         if (A_TickCount < requestEarliestContentProbeTick) {
             remainingContentProbeDelayMs := Max(1, requestEarliestContentProbeTick - A_TickCount)
             _DebugTrace_ExplorerCtrlAdd("request_wait"
@@ -12363,7 +12340,7 @@ RunExplorerCtrlAddWhenReady:
         if !pathProbeRequestIsCurrent {
             _DebugTrace_ExplorerCtrlAdd("request_aborted"
                 , "reason=superseded_during_startup_path_probe currentRequestId="
-                . explorerCtrlAddRequestId, True, requestId)
+                . requestOwner.current.id, True, requestId)
             Return
         }
         _DebugTrace_ExplorerCtrlAdd("path_probe"
@@ -12371,15 +12348,15 @@ RunExplorerCtrlAddWhenReady:
             . " path=[" . currentPath . "]", False, requestId)
 
         if (currentPath = "") {
-            explorerCtrlAddRequestPreviousPath             := ""
-            explorerCtrlAddRequestStablePathHitCount       := 0
+            request.previousPath             := ""
+            request.stablePathHitCount       := 0
             if (requestAllowPathlessContentReady && requestWindowClass == "#32770") {
                 ; Empty identity means the resolvers could not report a path; it does
                 ; not prove this confirmed file-dialog startup failed. Let Details
                 ; mode plus visible content authorize alignment instead.
-                explorerCtrlAddRequestPathlessContentFallbackActive := True
-                explorerCtrlAddRequestDeadlineTick := A_TickCount + k_explorerCtrlAddTimeoutMs
-                requestDeadlineTick                := explorerCtrlAddRequestDeadlineTick
+                request.pathlessContentFallbackActive := True
+                request.deadlineTick := A_TickCount + k_explorerCtrlAddTimeoutMs
+                requestDeadlineTick                := request.deadlineTick
                 _DebugTrace_ExplorerCtrlAdd("startup_pathless_content_fallback"
                     , "newContentDeadlineMs=" . k_explorerCtrlAddTimeoutMs
                     , False, requestId)
@@ -12392,30 +12369,30 @@ RunExplorerCtrlAddWhenReady:
             }
             else
                 _DebugTrace_ExplorerCtrlAdd("request_aborted" , "reason=startup_path_empty_at_deadline", True, requestId)
-            if (!explorerCtrlAddRequestPathlessContentFallbackActive)
+            if (!request.pathlessContentFallbackActive)
                 Return
         }
-        else if (currentPath = explorerCtrlAddRequestPreviousPath) {
-            explorerCtrlAddRequestStablePathHitCount += 1
+        else if (currentPath = request.previousPath) {
+            request.stablePathHitCount += 1
         }
         else {
-            explorerCtrlAddRequestPreviousPath             := currentPath
-            explorerCtrlAddRequestStablePathHitCount       := 1
+            request.previousPath             := currentPath
+            request.stablePathHitCount       := 1
         }
 
-        if !explorerCtrlAddRequestPathlessContentFallbackActive {
-            if (explorerCtrlAddRequestStablePathHitCount < 2) {
+        if !request.pathlessContentFallbackActive {
+            if (request.stablePathHitCount < 2) {
                 waitingForSecondStartupPathSample := True
                 _DebugTrace_ExplorerCtrlAdd("startup_path_sampled"
-                    , "hits=" . explorerCtrlAddRequestStablePathHitCount
+                    , "hits=" . request.stablePathHitCount
                     . " path=[" . currentPath . "]", False, requestId)
             }
             else {
                 ; Give the confirmed startup directory its own bounded file-view
                 ; readiness window.
-                explorerCtrlAddRequestDeadlineTick        := A_TickCount + k_explorerCtrlAddTimeoutMs
-                requestDeadlineTick                       := explorerCtrlAddRequestDeadlineTick
-                explorerCtrlAddRequestStablePathConfirmed := True
+                request.deadlineTick        := A_TickCount + k_explorerCtrlAddTimeoutMs
+                requestDeadlineTick                       := request.deadlineTick
+                request.stablePathConfirmed := True
                 _DebugTrace_ExplorerCtrlAdd("startup_path_confirmed"
                     , "path=[" . currentPath . "] newContentDeadlineMs="
                     . k_explorerCtrlAddTimeoutMs, False, requestId)
@@ -12426,7 +12403,7 @@ RunExplorerCtrlAddWhenReady:
     ; report a different nonempty directory before alignment. A confirmed #32770
     ; request may bypass only an unavailable post-click path after the short
     ; guard; a nonempty unchanged path remains gated to protect the old view.
-    if (requestRequiresPathChange && !explorerCtrlAddRequestPathChangeConfirmed) {
+    if (requestRequiresPathChange && !request.pathChangeConfirmed) {
         if (requestUsesNavigationEvents) {
             currentNavigationGeneration   := _GetExplorerNavigationGeneration(requestTargetHwnd)
             navigationEventPending        := currentNavigationGeneration != requestNavigationGeneration
@@ -12462,7 +12439,7 @@ RunExplorerCtrlAddWhenReady:
             if (currentPath != "") {
                 pathProbeSource := "navigate_complete_url"
                 Critical, On
-                pathProbeRequestIsCurrent := requestId = explorerCtrlAddRequestId
+                pathProbeRequestIsCurrent := requestId = requestOwner.current.id
                 Critical, Off
             }
         }
@@ -12476,20 +12453,20 @@ RunExplorerCtrlAddWhenReady:
         if !pathProbeRequestIsCurrent {
             _DebugTrace_ExplorerCtrlAdd("request_aborted"
                 , "reason=superseded_during_navigation_path_probe currentRequestId="
-                . explorerCtrlAddRequestId, True, requestId)
+                . requestOwner.current.id, True, requestId)
             Return
         }
         if (requestUsesNavigationEvents) {
             ; The URL consumes its exact event generation. A fallback PIDL read
             ; records the generation present when that synchronous read began, so
             ; a later event remains pending and wakes the next wait immediately.
-            explorerCtrlAddRequestNavigationGeneration := pathProbeSource == "navigate_complete_url"
+            request.navigationGeneration := pathProbeSource == "navigate_complete_url"
                 ? eventPathGeneration
                 : _GetExplorerLastPathReadGeneration(requestTargetHwnd)
 
-            explorerCtrlAddRequestNextNavigationFallbackTick := A_TickCount + k_explorerCtrlAddNavigationFallbackMs
-            requestNavigationGeneration                      := explorerCtrlAddRequestNavigationGeneration
-            requestNextNavigationFallbackTick                := explorerCtrlAddRequestNextNavigationFallbackTick
+            request.nextNavigationFallbackTick := A_TickCount + k_explorerCtrlAddNavigationFallbackMs
+            requestNavigationGeneration                      := request.navigationGeneration
+            requestNextNavigationFallbackTick                := request.nextNavigationFallbackTick
         }
         _DebugTrace_ExplorerCtrlAdd("path_probe"
             , "scenario=navigation elapsedMs=" . pathProbeElapsedMs
@@ -12511,20 +12488,20 @@ RunExplorerCtrlAddWhenReady:
         toolbarBaselineCrosscheckNeeded := False
         toolbarBaselineUnchangedHits    := 0
         Critical, On
-        if (requestId = explorerCtrlAddRequestId) {
+        if (requestId = requestOwner.current.id) {
             if (k_debugTraceExplorerCtrlAddEnabled
              && requestWindowClass == "#32770"
              && navigationPathState == "unchanged"
-             && explorerCtrlAddRequestLocationResolver == "dialog_toolbar_text") {
-                explorerCtrlAddRequestToolbarBaselineUnchangedHits += 1
-                toolbarBaselineUnchangedHits := explorerCtrlAddRequestToolbarBaselineUnchangedHits
-                if (toolbarBaselineUnchangedHits >= 2 && !explorerCtrlAddRequestToolbarBaselineCrosscheckMade) {
-                    explorerCtrlAddRequestToolbarBaselineCrosscheckMade := True
+             && request.locationResolver == "dialog_toolbar_text") {
+                request.toolbarBaselineUnchangedHits += 1
+                toolbarBaselineUnchangedHits := request.toolbarBaselineUnchangedHits
+                if (toolbarBaselineUnchangedHits >= 2 && !request.toolbarBaselineCrosscheckMade) {
+                    request.toolbarBaselineCrosscheckMade := True
                     toolbarBaselineCrosscheckNeeded := True
                 }
             }
             else
-                explorerCtrlAddRequestToolbarBaselineUnchangedHits := 0
+                request.toolbarBaselineUnchangedHits := 0
         }
         Critical, Off
 
@@ -12532,12 +12509,12 @@ RunExplorerCtrlAddWhenReady:
             _DebugTrace_RecordDialogToolbarBaselineCrosscheck(requestTargetHwnd, requestInitialPath
                 , currentPath, toolbarBaselineUnchangedHits, requestId)
             Critical, On
-            toolbarBaselineCrosscheckRequestIsCurrent := (requestId = explorerCtrlAddRequestId)
+            toolbarBaselineCrosscheckRequestIsCurrent := (requestId = requestOwner.current.id)
             Critical, Off
             if !toolbarBaselineCrosscheckRequestIsCurrent {
                 _DebugTrace_ExplorerCtrlAdd("request_aborted"
                     , "reason=superseded_during_dialog_toolbar_baseline_crosscheck currentRequestId="
-                    . explorerCtrlAddRequestId, True, requestId)
+                    . requestOwner.current.id, True, requestId)
                 Return
             }
         }
@@ -12561,10 +12538,10 @@ RunExplorerCtrlAddWhenReady:
             ; instead of spending that window repeatedly asking for a missing path.
             ; Details mode may authorize one early alignment; visible content can
             ; then authorize the corrective alignment without another path lookup.
-            explorerCtrlAddRequestDeadlineTick                  := A_TickCount + k_explorerCtrlAddTimeoutMs
-            explorerCtrlAddRequestPathlessContentFallbackActive := True
-            explorerCtrlAddRequestRequirePathChange             := False
-            requestDeadlineTick                                 := explorerCtrlAddRequestDeadlineTick
+            request.deadlineTick                  := A_TickCount + k_explorerCtrlAddTimeoutMs
+            request.pathlessContentFallbackActive := True
+            request.requirePathChange             := False
+            requestDeadlineTick                                 := request.deadlineTick
             requestRequiresPathChange                           := False
             _DebugTrace_ExplorerCtrlAdd("navigation_pathless_view_state_fallback"
                 , "initialPath=[" . requestInitialPath . "] newContentDeadlineMs="
@@ -12604,9 +12581,9 @@ RunExplorerCtrlAddWhenReady:
         else {
             ; Give the destination file view its own bounded Details/content window.
             ; Otherwise a slow path change could consume the original deadline.
-            explorerCtrlAddRequestDeadlineTick        := A_TickCount + k_explorerCtrlAddTimeoutMs
-            requestDeadlineTick                       := explorerCtrlAddRequestDeadlineTick
-            explorerCtrlAddRequestPathChangeConfirmed := True
+            request.deadlineTick        := A_TickCount + k_explorerCtrlAddTimeoutMs
+            requestDeadlineTick                       := request.deadlineTick
+            request.pathChangeConfirmed := True
             _DebugTrace_ExplorerCtrlAdd("path_change_confirmed"
                 , "currentPath=[" . currentPath . "] newContentDeadlineMs="
                 . k_explorerCtrlAddTimeoutMs, False, requestId)
@@ -12618,9 +12595,9 @@ RunExplorerCtrlAddWhenReady:
     ; and gate together so a superseding request cannot mix its timing state into
     ; this callback.
     Critical, On
-    contentProbeGateIsCurrent := (requestId = explorerCtrlAddRequestId)
+    contentProbeGateIsCurrent := (requestId = requestOwner.current.id)
     if contentProbeGateIsCurrent
-        requestEarliestContentProbeTick := explorerCtrlAddRequestEarliestContentProbeTick
+        requestEarliestContentProbeTick := request.earliestContentProbeTick
 
     contentProbeGateClosed := contentProbeGateIsCurrent && A_TickCount < requestEarliestContentProbeTick
     if contentProbeGateClosed {
@@ -12631,7 +12608,7 @@ RunExplorerCtrlAddWhenReady:
     if !contentProbeGateIsCurrent {
         _DebugTrace_ExplorerCtrlAdd("request_aborted"
             , "reason=superseded_before_content_probe_gate currentRequestId="
-            . explorerCtrlAddRequestId, True, requestId)
+            . requestOwner.current.id, True, requestId)
         Return
     }
     if contentProbeGateClosed {
@@ -12680,9 +12657,9 @@ RunExplorerCtrlAddWhenReady:
         }
 
         Critical, On
-        preProbeSendClaimed := (requestId = explorerCtrlAddRequestId && explorerCtrlAddRequestPreProbeSendPending)
+        preProbeSendClaimed := (requestId = requestOwner.current.id && request.preProbeSendPending)
         if (preProbeSendClaimed)
-            explorerCtrlAddRequestPreProbeSendPending := False
+            request.preProbeSendPending := False
         Critical, Off
 
         if (preProbeSendClaimed) {
@@ -12693,10 +12670,10 @@ RunExplorerCtrlAddWhenReady:
                 , False, requestId)
             SendCtrlAdd(requestTargetHwnd, currentClass, requestSourceCtrlNN, False, ""
                 , requestRestoreTreeFocus, preProbeResolvedTarget, requestId)
-            if (requestId != explorerCtrlAddRequestId) {
+            if (requestId != requestOwner.current.id) {
                 _DebugTrace_ExplorerCtrlAdd("request_aborted"
                     , "reason=superseded_during_pre_probe_send currentRequestId="
-                    . explorerCtrlAddRequestId, True, requestId)
+                    . requestOwner.current.id, True, requestId)
                 Return
             }
         }
@@ -12744,10 +12721,10 @@ RunExplorerCtrlAddWhenReady:
     ; An in-flight UIA call can ignore its requested timeout. Stop here if it
     ; returned after this request's deadline, before its readiness result can
     ; authorize either a Details-only or content-confirmed alignment.
-    if (requestId != explorerCtrlAddRequestId) {
+    if (requestId != requestOwner.current.id) {
         _DebugTrace_ExplorerCtrlAdd("request_aborted"
             , "reason=superseded_during_content_probe currentRequestId="
-            . explorerCtrlAddRequestId
+            . requestOwner.current.id
             . " probeElapsedMs=" . contentProbeElapsedMs
             , True, requestId)
         Return
@@ -12815,11 +12792,11 @@ RunExplorerCtrlAddWhenReady:
     ; complete native candidate scan before this cached identity is replaced.
     if (requestWindowClass == "#32770") {
         Critical, On
-        if (requestId == explorerCtrlAddRequestId) {
+        if (requestId == requestOwner.current.id) {
             if IsObject(contentProbeResolvedTarget)
-                explorerCtrlAddRequestPreferredTarget := contentProbeResolvedTarget
+                request.preferredTarget := contentProbeResolvedTarget
             else if (contentProbePreferredTargetState != "unused")
-                explorerCtrlAddRequestPreferredTarget := ""
+                request.preferredTarget := ""
         }
         Critical, Off
     }
@@ -12828,9 +12805,9 @@ RunExplorerCtrlAddWhenReady:
     ; prevents a slow probe from populating a replacement request's cache.
     if (requestWindowClass == "CabinetWClass" && contentProbeDetailsReady && !requestDetailsConfirmed) {
         Critical, On
-        if (requestId == explorerCtrlAddRequestId && !explorerCtrlAddRequestDetailsConfirmed) {
-            explorerCtrlAddRequestDetailsConfirmed := True
-            explorerCtrlAddRequestDetailsReason    := contentProbeDetailsReason
+        if (requestId == requestOwner.current.id && !request.detailsConfirmed) {
+            request.detailsConfirmed := True
+            request.detailsReason    := contentProbeDetailsReason
         }
         Critical, Off
     }
@@ -12858,7 +12835,7 @@ RunExplorerCtrlAddWhenReady:
     ; restart startup readiness so the old folder cannot authorize alignment.
     if ((contentProbe.state == "ready" || detailsOnlySendCandidate)
      && requestRequiresStablePath
-     && !explorerCtrlAddRequestPathlessContentFallbackActive) {
+     && !request.pathlessContentFallbackActive) {
         pathProbeStartTick        := A_TickCount
         pathProbeRequestIsCurrent := False
         currentPath               := _GetExplorerCtrlAddRequestPath(requestTargetHwnd , requestWindowClass, requestId, pathProbeRequestIsCurrent)
@@ -12867,12 +12844,12 @@ RunExplorerCtrlAddWhenReady:
         if !pathProbeRequestIsCurrent {
             _DebugTrace_ExplorerCtrlAdd("request_aborted"
                 , "reason=superseded_during_startup_pre_send_revalidation currentRequestId="
-                . explorerCtrlAddRequestId, True, requestId)
+                . requestOwner.current.id, True, requestId)
             Return
         }
         _DebugTrace_ExplorerCtrlAdd("path_probe"
             , "scenario=startup_pre_send_revalidate elapsedMs=" . pathProbeElapsedMs
-            . " confirmedPath=[" . explorerCtrlAddRequestPreviousPath . "]"
+            . " confirmedPath=[" . request.previousPath . "]"
             . " currentPath=[" . currentPath . "]", False, requestId)
 
         if (currentPath = "" && requestWindowClass == "#32770" && requestAllowPathlessContentReady) {
@@ -12880,21 +12857,21 @@ RunExplorerCtrlAddWhenReady:
             ; reporting it during the final synchronous recheck. Preserve the proven
             ; Details state and let the same pathless view-state fallback authorize
             ; the send instead of restarting an unobtainable path sequence forever.
-            explorerCtrlAddRequestPathlessContentFallbackActive := True
+            request.pathlessContentFallbackActive := True
             _DebugTrace_ExplorerCtrlAdd("startup_pre_send_pathless_view_state_fallback"
-                , "confirmedPath=[" . explorerCtrlAddRequestPreviousPath . "]"
+                , "confirmedPath=[" . request.previousPath . "]"
                 , False, requestId)
         }
-        else if (currentPath != explorerCtrlAddRequestPreviousPath) {
-            explorerCtrlAddRequestDeadlineTick             := A_TickCount + k_newExplorerCtrlAddTimeoutMs
+        else if (currentPath != request.previousPath) {
+            request.deadlineTick             := A_TickCount + k_newExplorerCtrlAddTimeoutMs
             ; A new startup path can select a different view mode or native file
             ; panel, so every request-scoped readiness hint must be rebuilt.
-            explorerCtrlAddRequestDetailsConfirmed         := False
-            explorerCtrlAddRequestDetailsReason            := ""
-            explorerCtrlAddRequestPreferredTarget          := ""
-            explorerCtrlAddRequestPreviousPath             := currentPath
-            explorerCtrlAddRequestStablePathConfirmed      := False
-            explorerCtrlAddRequestStablePathHitCount       := (currentPath = "") ? 0 : 1
+            request.detailsConfirmed         := False
+            request.detailsReason            := ""
+            request.preferredTarget          := ""
+            request.previousPath             := currentPath
+            request.stablePathConfirmed      := False
+            request.stablePathHitCount       := (currentPath = "") ? 0 : 1
 
             _DebugTrace_ExplorerCtrlAdd("startup_path_reset"
                 , "reason=pre_send_path_changed path=[" . currentPath . "] nextTimerMs="
@@ -12936,10 +12913,10 @@ RunExplorerCtrlAddWhenReady:
         }
 
         Critical, On
-        detailsOnlySendClaimed := (requestId = explorerCtrlAddRequestId && explorerCtrlAddRequestDetailsOnlySendPending)
+        detailsOnlySendClaimed := (requestId = requestOwner.current.id && request.detailsOnlySendPending)
         if (detailsOnlySendClaimed) {
-            explorerCtrlAddRequestDetailsOnlySendPending := False
-            explorerCtrlAddRequestDetailsOnlySendMade    := True
+            request.detailsOnlySendPending := False
+            request.detailsOnlySendMade    := True
         }
         Critical, Off
 
@@ -12960,8 +12937,8 @@ RunExplorerCtrlAddWhenReady:
             ; Do not issue the claimed Details-only alignment after its deadline.
             if (A_TickCount >= requestDeadlineTick) {
                 Critical, On
-                if (requestId = explorerCtrlAddRequestId)
-                    explorerCtrlAddRequestDetailsOnlySendMade := False
+                if (requestId = requestOwner.current.id)
+                    request.detailsOnlySendMade := False
                 Critical, Off
                 _DebugTrace_ExplorerCtrlAdd("request_aborted"
                     , "reason=details_only_deadline_before_dispatch"
@@ -12973,10 +12950,10 @@ RunExplorerCtrlAddWhenReady:
             SendCtrlAdd(requestTargetHwnd, detailsOnlyClass, requestSourceCtrlNN, False, ""
                 , requestRestoreTreeFocus, detailsOnlyResolvedTarget, requestId)
 
-            if (requestId != explorerCtrlAddRequestId) {
+            if (requestId != requestOwner.current.id) {
                 _DebugTrace_ExplorerCtrlAdd("request_aborted"
                     , "reason=superseded_during_details_only_send currentRequestId="
-                    . explorerCtrlAddRequestId, True, requestId)
+                    . requestOwner.current.id, True, requestId)
                 Return
             }
             requestDetailsOnlySendMade    := True
@@ -13077,10 +13054,10 @@ RunExplorerCtrlAddWhenReady:
         Return
     }
 
-    if (requestId != explorerCtrlAddRequestId) {
+    if (requestId != requestOwner.current.id) {
         _DebugTrace_ExplorerCtrlAdd("request_aborted"
             , "reason=superseded_after_details_content_probe currentRequestId="
-            . explorerCtrlAddRequestId, True, requestId)
+            . requestOwner.current.id, True, requestId)
         Return
     }
 
@@ -13118,7 +13095,8 @@ RunExplorerCtrlAddWhenReady:
         . " detailsReason=[" . contentProbeDetailsReason . "]"
         . " hasResolvedTarget=" . IsObject(verifiedResolvedTarget)
         , True, requestId)
-Return
+    Return
+}
 
 ; Deferred recovery for a first click into an inactive Explorer/file-dialog
 ; window. This intentionally does not replay the full ~LButton handler: by the
@@ -13146,6 +13124,9 @@ _RunPostActivationLButtonCheck(columnGesture) {
     global
     local queuedId, deadlineTick, targetCtrl, capturedHeaderKind, targetHwnd, initialPath, clickX, clickY
     local clickKind, targetClass, titleBarState, postActivationBlankClick, headerKind
+    local requestOwner
+    ; Keep a local reference to the private owner; current always names the latest request.
+    requestOwner := _ExplorerCtrlAddState()
     ; Copy the pending snapshot first; every later guard validates that it still
     ; describes the current foreground target.
     queuedId           := postActivationLButtonId
@@ -13273,7 +13254,7 @@ _RunPostActivationLButtonCheck(columnGesture) {
         ; Reject unknown or unrelated navigation actions before choosing Refresh versus changed-path rules.
         if !(headerKind = "refresh" || headerKind = "path_change") {
             rejectionReason := (headerKind = "unavailable") ? "header_kind_unavailable" : "header_kind_not_navigation"
-            activeRequestId := debugTraceExplorerCtrlAddRequestOpen ? explorerCtrlAddRequestId : 0
+            activeRequestId := debugTraceExplorerCtrlAddRequestOpen ? requestOwner.current.id : 0
             _DebugTrace_ExplorerCtrlAdd("header_request_rejected"
                 , "hwnd=" . targetHwnd
                 . " class=" . targetClass
@@ -14035,8 +14016,10 @@ _HandleLButtonDoubleClick(_winIdD, _winClassD, _winCtrlD, directUIClickKind, hea
 ; Route an already-qualified tree or navigation-header click at its existing branch.
 ; Tree completion/rejected headers return True; accepted headers retain owner cleanup.
 _HandleLButtonNavigationClick(_winIdD, _winClassD, lbX1, lbY1, activeBeforeLButton, navigationStartPath, navigationHeaderKind, isTreeClick := False) {
-    global _winCtrlU, _winIdU, activeRequestId, debugTraceExplorerCtrlAddRequestOpen, explorerCtrlAddRequestId
+    global _winCtrlU, _winIdU, activeRequestId, debugTraceExplorerCtrlAddRequestOpen
     global headerKind, k_explorerCtrlAddRefreshMinimumWaitMs, lbX2, lbY2, rejectionReason, useCapturedHeaderKind
+    ; Keep a local reference to the private owner; current always names the latest request.
+    requestOwner := _ExplorerCtrlAddState()
 
     if (isTreeClick) {
         if (!GetKeyState("LButton", "P") && _winIdU = _winIdD)
@@ -14058,7 +14041,7 @@ _HandleLButtonNavigationClick(_winIdD, _winClassD, lbX1, lbY1, activeBeforeLButt
                 : _GetExplorerHeaderNavigationKind(lbX2, lbY2, 2000)
     if !(headerKind = "refresh" || headerKind = "path_change") {
         rejectionReason := (headerKind = "unavailable") ? "header_kind_unavailable" : "header_kind_not_navigation"
-        activeRequestId := debugTraceExplorerCtrlAddRequestOpen ? explorerCtrlAddRequestId : 0
+        activeRequestId := debugTraceExplorerCtrlAddRequestOpen ? requestOwner.current.id : 0
         _DebugTrace_ExplorerCtrlAdd("header_request_rejected"
             , "hwnd=" . _winIdU
             . " class=" . _winClassD
@@ -15405,7 +15388,8 @@ WaitForExplorerLoad(targetHwndID, skipFocus := False, isCabinetWClass10 := False
 _RequestNonExplorerSysListViewCtrlAdd(hwnd, windowClass, ctrlNN) {
     static timerCallback := ""
 
-    if (!IsForegroundWindow(hwnd) || GetKeyState("LButton", "P"))
+    ; Do not retain a delayed native request received during another alignment.
+    if (_NativeColumnAutoFitState().busy || !IsForegroundWindow(hwnd) || GetKeyState("LButton", "P"))
         return
 
     try {
@@ -16010,7 +15994,7 @@ _OnEverythingResultsCreated(hookHwnd, eventId, listViewHwnd, objectId, childId, 
     objectId := objectId << 32 >> 32
     childId := childId << 32 >> 32
     eventTick &= 0xFFFFFFFF
-    if (gExiting || eventId != 0x8000 || objectId != -4 || childId != 0 || !listViewHwnd) {
+    if (gExiting || _NativeColumnAutoFitState().busy || eventId != 0x8000 || objectId != -4 || childId != 0 || !listViewHwnd) {
         return
     }
     if (GetWindowClassName(listViewHwnd) != "SysListView32") {
@@ -16087,7 +16071,7 @@ _TryAutoFitEverythingResultsColumns(everythingHwnd, ByRef failureInfo := "") {
         return False
     }
 
-    autoFitSucceeded := AutoFitSysListViewColumns(listViewHwnd
+    autoFitSucceeded := _AutoFitSysListViewColumns(listViewHwnd
         , k_nativeSysListViewColumnAutoFitMode, 75, failureInfo)
     failureTrace := ""
     if IsObject(failureInfo) {
@@ -16102,28 +16086,11 @@ _TryAutoFitEverythingResultsColumns(everythingHwnd, ByRef failureInfo := "") {
     return autoFitSucceeded
 }
 
-; Size immediately; newer requests replace the single failure-only retry.
-; Activation may wait longer before retrying; results updates keep the 25 ms default.
+; Everything shares the native busy guard; activation keeps its 100 ms retry.
+; hwnd owns discovery, kind selects Everything, and retryDelayMs is 25 or 100.
 _TryAutoFitEverythingResultsColumnsWithRetry(everythingHwnd, retryDelayMs := 25) {
-    ; Keep one pending timer and reject older calls that resume after a newer request.
-    static requestId := 0, retryCallback := ""
-
-    requestId += 1
-    currentRequestId := requestId
-    if (IsObject(retryCallback)) {
-        SetTimer, % retryCallback, Delete
-        retryCallback := ""
-    }
-    autoFitSucceeded := _TryAutoFitEverythingResultsColumns(everythingHwnd)
-    ; Native sizing can yield, so a superseded call must not rearm an older retry.
-    if (!autoFitSucceeded && currentRequestId = requestId) {
-        retryCallback := Func("_TryAutoFitEverythingResultsColumns").Bind(everythingHwnd)
-        SetTimer, % retryCallback, % -retryDelayMs
-        _DebugTrace_ExplorerCtrlAdd("everything_autofit_retry_queued"
-            , "hwnd=" . everythingHwnd . " delayMs=" . retryDelayMs
-            , False, "everything_autofit_" . everythingHwnd)
-    }
-    return autoFitSucceeded
+    request := {hwnd: everythingHwnd, kind: "everything", retryDelayMs: retryDelayMs}
+    return _RequestNativeColumnAutoFit(request)
 }
 
 ; Revalidate a UIA-resolved Details target immediately before SendCtrlAdd()
@@ -17669,7 +17636,7 @@ _TestNativeColumnWidthSnapshot() {
 ; hang this script. True means every nonzero-width column accepted its width,
 ; including success when all columns were skipped. False stops native callers
 ; without a keyboard fallback. failureInfo identifies the failed operation/column.
-AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 75, ByRef failureInfo := "") {
+_AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 75, ByRef failureInfo := "") {
     static HDM_GETITEMCOUNT                 := 0x1200
     static LVM_GETHEADER                    := 0x101F
     static LVM_GETCOLUMNWIDTH               := 0x101D
@@ -17834,6 +17801,145 @@ AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 7
         rootHwnd := DllCall("user32\GetAncestor", "Ptr", listViewHwnd, "UInt", 2, "Ptr")
         _RequestColumnWidthRefresh(rootHwnd, listViewHwnd, "native_auto_align")
     }
+}
+
+
+; Process-local ownership shared by every native column-alignment route.
+_NativeColumnAutoFitState() {
+    ; busy covers the first attempt, delay, and retry; id identifies its owner.
+    ; retryCallback retains the one permitted retry until completion or cleanup.
+    static state := {busy: False, id: 0, retryCallback: ""}
+    return state
+}
+
+; Release only this operation's ownership, including an exceptional exit.
+_ReleaseNativeColumnAutoFit(requestId) {
+    state := _NativeColumnAutoFitState()
+    priorCritical := A_IsCritical
+    Critical, On
+    try {
+        ; An older cleanup must never release a later operation's guard.
+        if (state.id != requestId)
+            return
+        if IsObject(state.retryCallback) {
+            callback := state.retryCallback
+            SetTimer, %callback%, Delete
+        }
+        state.retryCallback := ""
+        state.busy := False
+    } finally {
+        Critical, %priorCritical%
+    }
+}
+
+; Admit one native operation; overlaps are skipped, never retained for later.
+_RequestNativeColumnAutoFit(request, ByRef failureInfo := "") {
+    global gExiting
+    state := _NativeColumnAutoFitState()
+    priorCritical := A_IsCritical
+    Critical, On
+    try {
+        ; Claim ownership before any native work can yield to another request.
+        if (gExiting || state.busy) {
+            failureInfo := {stage: gExiting ? "script_exiting" : "alignment_busy", skipped: True}
+            return False
+        }
+        state.busy := True
+        state.id += 1
+        request.id := state.id
+    } finally {
+        Critical, %priorCritical%
+    }
+
+    retryQueued := False
+    try {
+        ; Retain input identity so a delayed retry cannot overwrite a newer click.
+        request.mouseInputId := _ColumnWidthCacheState().mouseInputId
+        if (request.kind = "native")
+            request.hwnd := DllCall("user32\GetAncestor", "Ptr", request.listViewHwnd, "UInt", 2, "Ptr")
+        succeeded := _RunNativeColumnAutoFitAttempt(request, False, failureInfo)
+        ; Success releases ownership immediately and never drains ignored requests.
+        if (!succeeded && !gExiting) {
+            request.epoch := _ColumnWidthCacheState().epoch
+            callback := Func("_RetryNativeColumnAutoFit").Bind(request)
+            priorCritical := A_IsCritical
+            Critical, On
+            try {
+                state.retryCallback := callback
+                retryQueued := True
+                SetTimer, %callback%, % -Max(1, request.retryDelayMs)
+            } finally {
+                Critical, %priorCritical%
+            }
+            eventName := request.kind = "everything" ? "everything_autofit_retry_queued" : "native_autofit_retry_queued"
+            _DebugTrace_ExplorerCtrlAdd(eventName
+                , "hwnd=" . request.hwnd . " delayMs=" . request.retryDelayMs
+                , False, request.kind = "everything" ? "everything_autofit_" . request.hwnd : "native_autofit_" . request.id)
+        }
+        return succeeded
+    } finally {
+        ; A queued retry keeps the same ownership across its entire delay.
+        if (!retryQueued)
+            _ReleaseNativeColumnAutoFit(request.id)
+    }
+}
+
+; Run the sole retry under its existing guard; never schedule a third attempt.
+_RetryNativeColumnAutoFit(request) {
+    try {
+        succeeded := _RunNativeColumnAutoFitAttempt(request, True, failureInfo)
+        failureTrace := ""
+        if IsObject(failureInfo) {
+            for failureKey, failureValue in failureInfo
+                failureTrace .= " " . failureKey . "=" . failureValue
+        }
+        _DebugTrace_ExplorerCtrlAdd("native_autofit_retry_result"
+            , "kind=" . request.kind . " hwnd=" . request.hwnd . " succeeded=" . succeeded . failureTrace
+            , False, "native_autofit_" . request.id)
+    } finally {
+        _ReleaseNativeColumnAutoFit(request.id)
+    }
+}
+
+; Select the guarded operation and validate delayed work before touching columns.
+_RunNativeColumnAutoFitAttempt(request, isRetry, ByRef failureInfo := "") {
+    global disableSendCtrlHwnd, gExiting
+    failureInfo := ""
+    if gExiting {
+        failureInfo := {stage: "script_exiting"}
+        return False
+    }
+    ; Deferred attempts must still belong to the same input and width operation.
+    if (isRetry && (request.epoch != _ColumnWidthCacheState().epoch
+        || request.mouseInputId != _ColumnWidthCacheState().mouseInputId
+        || GetKeyState("LButton", "P") || GetKeyState("RButton", "P")
+        || GetKeyState("MButton", "P") || GetKeyState("XButton1", "P") || GetKeyState("XButton2", "P"))) {
+        failureInfo := {stage: "retry_context_changed", skipped: True}
+        return False
+    }
+    ; Preserve foreground and manual-column-width protection on the retry too.
+    if (isRetry && (!IsForegroundWindow(request.hwnd) || disableSendCtrlHwnd == request.hwnd)) {
+        failureInfo := {stage: "retry_target_unavailable_or_blocked", skipped: True}
+        return False
+    }
+    if (request.kind = "everything")
+        return _TryAutoFitEverythingResultsColumns(request.hwnd, failureInfo)
+    ; A recreated or reparented control cannot inherit the old control's retry.
+    if (isRetry && DllCall("user32\GetAncestor", "Ptr", request.listViewHwnd, "UInt", 2, "Ptr") != request.hwnd) {
+        failureInfo := {stage: "retry_control_replaced", skipped: True}
+        return False
+    }
+    return _AutoFitSysListViewColumns(request.listViewHwnd, request.mode, request.timeoutMs, failureInfo)
+}
+
+; Public native-sizing entry: all ListView callers share one guard and one retry.
+; The return value describes the immediate attempt; a failed attempt may queue its retry.
+; Busy requests return False with failureInfo.skipped and never queue another attempt.
+; hwnd identifies the original parent; kind selects native or Everything discovery.
+; listViewHwnd/mode/timeoutMs retain the native arguments; retryDelayMs is the delay.
+AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 75, ByRef failureInfo := "") {
+    request := {kind: "native", listViewHwnd: listViewHwnd, mode: mode, retryDelayMs: 25, timeoutMs: timeoutMs}
+    return _RequestNativeColumnAutoFit(request, failureInfo)
 }
 
 ; Return true when the native SysListView32 type bits select Details/Report view.
