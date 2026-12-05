@@ -3168,7 +3168,8 @@ ClassifyDialog32770(hWnd, windowClass := "") {
     } catch {
         return "unknown"
     }
-    if (ErrorLevel || ctrlList = "")
+    ; WinGet ControlList leaves ErrorLevel unchanged; inspect its returned list.
+    if (ctrlList = "")
         return "unknown"
 
     ; Generic DirectUI and tree controls are intentionally excluded because
@@ -14448,35 +14449,40 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
                 isBlankSpaceExplorer := listViewClick.blank
             }
 
-            ; Poll for a starting folder only for item/background clicks; headers do not need this navigation baseline.
+            ; DirectUI background clicks reuse their baseline; other eligible clicks retain path retries.
             If (!isColumnHeader && (isBlankSpaceExplorer || isItemClick)) {
-                Loop,20 {
-                    ; Stop a superseded click before another folder lookup can do more work.
-                    if (_IsFileViewClickSuperseded(listViewClick, "before_path_poll")) {
-                        GoSub, EnableTimers
-                        Return
-                    }
-                    ; Abort folder polling after focus changes, before another lookup can target the old window.
-                    if (WinExist("A") != _winIdD) {
-                        ; Trace this exit decision before leaving the current click branch; diagnostics remain optional.
-                        if headerTraceCandidate
-                            _DebugTrace_ExplorerHeader("header_click_skipped"
-                                , "hwnd=" . _winIdD . " reason=foreground_changed_during_path_probe foreground=" . WinExist("A")
-                                , True, headerTraceDownTick)
-                        GoSub, EnableTimers
-                        Return
-                    }
-                    prevPath := GetExplorerPath(_winIdD)
-                    ; Discard a superseded folder result before accepting it as this click's navigation baseline.
-                    if (_IsFileViewClickSuperseded(listViewClick, "after_path_poll")) {
-                        GoSub, EnableTimers
-                        Return
-                    }
-                    ; Stop polling as soon as a folder is available instead of adding another retry delay.
-                    if (prevPath != "")
-                        break
+                ; Reuse the pre-classification baseline for a DirectUI background click.
+                if (isExplorerDirectUIClick && isBlankSpaceExplorer) {
+                    prevPath := navigationStartPath
+                } else {
+                    Loop,20 {
+                        ; Stop a superseded click before another folder lookup can do more work.
+                        if (_IsFileViewClickSuperseded(listViewClick, "before_path_poll")) {
+                            GoSub, EnableTimers
+                            Return
+                        }
+                        ; Abort folder polling after focus changes, before another lookup can target the old window.
+                        if (WinExist("A") != _winIdD) {
+                            ; Trace this exit decision before leaving the current click branch; diagnostics remain optional.
+                            if headerTraceCandidate
+                                _DebugTrace_ExplorerHeader("header_click_skipped"
+                                    , "hwnd=" . _winIdD . " reason=foreground_changed_during_path_probe foreground=" . WinExist("A")
+                                    , True, headerTraceDownTick)
+                            GoSub, EnableTimers
+                            Return
+                        }
+                        prevPath := GetExplorerPath(_winIdD)
+                        ; Discard a superseded folder result before accepting it as this click's navigation baseline.
+                        if (_IsFileViewClickSuperseded(listViewClick, "after_path_poll")) {
+                            GoSub, EnableTimers
+                            Return
+                        }
+                        ; Stop polling as soon as a folder is available instead of adding another retry delay.
+                        if (prevPath != "")
+                            break
 
-                    Sleep, 15
+                        Sleep, 15
+                    }
                 }
             }
         }
