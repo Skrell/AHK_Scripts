@@ -555,8 +555,7 @@ Global disableEnter                                          := False
 Global TimeOfLastHotkeyTyped                                 := A_TickCount
 ; +----------------------------------------------------------------------------+
 ; | Everything Native Column Auto-Fit State                                    |
-; | Result-refresh notifications trigger sizing after Everything updates.      |
-; | First activation retains immediate sizing and one failure-only retry.      |
+; | See the native column alignment flow above _NativeColumnAutoFitState().    |
 ; +----------------------------------------------------------------------------+
 ; Results-refresh notification hook; installed after startup initialization.
 Global hEverythingResultsHook                               := 0
@@ -3433,7 +3432,6 @@ OnWinActiveChange(hWinEventHook, vEvent, hWnd)
         }
         ; Give a newly tracked Everything window its native sizing/retry route before ordinary alignment fallback.
         else if (isFirstTrackedActivation && vWinProc == "Everything.exe") {
-            ; Keep the shared busy guard through the single 100 ms startup retry.
             _TryAutoFitEverythingResultsColumnsWithRetry(hWnd, 100)
         ; Otherwise, align normally only when taskbar placement did not already handle this activation.
         } else if (!taskbarExplorerMoveMade) {
@@ -14131,6 +14129,8 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     }
 
     WinGetClass, _winClassD, ahk_id %_winIdD%
+    ; Untraced clicks still pass this timestamp to the action helpers.
+    headerTraceDownTick := 0
     ; Record candidate file-view clicks too, so failed header classification is visible.
     headerTraceCandidate := k_debugTraceExplorerCtrlAddEnabled
         && (_winClassD == "CabinetWClass" || _winClassD == "#32770")
@@ -16092,8 +16092,7 @@ _TryAutoFitEverythingResultsColumns(everythingHwnd, ByRef failureInfo := "") {
     return autoFitSucceeded
 }
 
-; Everything shares the native busy guard; activation keeps its 100 ms retry.
-; hwnd owns discovery, kind selects Everything, and retryDelayMs is 25 or 100.
+; Pass the Everything window handle for results ListView discovery at attempt time.
 _TryAutoFitEverythingResultsColumnsWithRetry(everythingHwnd, retryDelayMs := 25) {
     request := {hwnd: everythingHwnd, kind: "everything", retryDelayMs: retryDelayMs}
     return _RequestNativeColumnAutoFit(request)
@@ -17810,10 +17809,35 @@ _AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 
 }
 
 
-; Process-local ownership shared by every native column-alignment route.
+/*
+Native column alignment (condensed pseudo-code)
+
+Everything's first activation (100 ms retry) or results update (25 ms)
+    -> _TryAutoFitEverythingResultsColumnsWithRetry(...)
+Native ListView activation, click/navigation, wheel or header (25 ms retry)
+    -> AutoFitSysListViewColumns(...)
+
+Both wrappers call _RequestNativeColumnAutoFit(request):
+    Under Critical:
+        if gExiting or state.busy: return False  # Skip this request.
+        state.busy = True                        # One flag for all routes.
+        assign request.id
+    retryQueued = False
+    try:
+        succeeded = _RunNativeColumnAutoFitAttempt(request, False)  # Align.
+        if !succeeded and !gExiting:
+            schedule _RetryNativeColumnAutoFit(request) once
+            retryQueued = True                  # Stay busy during the wait.
+        return succeeded
+    finally:
+        if !retryQueued: _ReleaseNativeColumnAutoFit(request.id)
+
+_RetryNativeColumnAutoFit(request):
+    try: _RunNativeColumnAutoFitAttempt(request, True)  # Revalidate, then align.
+    finally: _ReleaseNativeColumnAutoFit(request.id)    # Clears state.busy.
+*/
 _NativeColumnAutoFitState() {
-    ; busy covers the first attempt, delay, and retry; id identifies its owner.
-    ; retryCallback retains the one permitted retry until completion or cleanup.
+    ; id identifies the owner. retryCallback holds the timer for cleanup.
     static state := {busy: False, id: 0, retryCallback: ""}
     return state
 }
@@ -17838,7 +17862,6 @@ _ReleaseNativeColumnAutoFit(requestId) {
     }
 }
 
-; Admit one native operation; overlaps are skipped, never retained for later.
 _RequestNativeColumnAutoFit(request, ByRef failureInfo := "") {
     global gExiting
     state := _NativeColumnAutoFitState()
@@ -17864,7 +17887,6 @@ _RequestNativeColumnAutoFit(request, ByRef failureInfo := "") {
         if (request.kind = "native")
             request.hwnd := DllCall("user32\GetAncestor", "Ptr", request.listViewHwnd, "UInt", 2, "Ptr")
         succeeded := _RunNativeColumnAutoFitAttempt(request, False, failureInfo)
-        ; Success releases ownership immediately and never drains ignored requests.
         if (!succeeded && !gExiting) {
             request.epoch := _ColumnWidthCacheState().epoch
             callback := Func("_RetryNativeColumnAutoFit").Bind(request)
@@ -17884,13 +17906,11 @@ _RequestNativeColumnAutoFit(request, ByRef failureInfo := "") {
         }
         return succeeded
     } finally {
-        ; A queued retry keeps the same ownership across its entire delay.
         if (!retryQueued)
             _ReleaseNativeColumnAutoFit(request.id)
     }
 }
 
-; Run the sole retry under its existing guard; never schedule a third attempt.
 _RetryNativeColumnAutoFit(request) {
     try {
         succeeded := _RunNativeColumnAutoFitAttempt(request, True, failureInfo)
@@ -17938,11 +17958,8 @@ _RunNativeColumnAutoFitAttempt(request, isRetry, ByRef failureInfo := "") {
     return _AutoFitSysListViewColumns(request.listViewHwnd, request.mode, request.timeoutMs, failureInfo)
 }
 
-; Public native-sizing entry: all ListView callers share one guard and one retry.
-; The return value describes the immediate attempt; a failed attempt may queue its retry.
-; Busy requests return False with failureInfo.skipped and never queue another attempt.
-; hwnd identifies the original parent; kind selects native or Everything discovery.
-; listViewHwnd/mode/timeoutMs retain the native arguments; retryDelayMs is the delay.
+; Public entry for an already resolved ListView. The caller gets the first attempt result.
+; failureInfo.skipped distinguishes a rejected request from a native sizing failure.
 AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 75, ByRef failureInfo := "") {
     request := {kind: "native", listViewHwnd: listViewHwnd, mode: mode, retryDelayMs: 25, timeoutMs: timeoutMs}
     return _RequestNativeColumnAutoFit(request, failureInfo)
@@ -26813,6 +26830,7 @@ SafeUIA_GetAutoId(el) {
 ::annotate::
 ::faulty::
 ::fungi::
+::tying::
 ;------------------------------------------------------------------------------
 ; Special Exceptions
 ;------------------------------------------------------------------------------
