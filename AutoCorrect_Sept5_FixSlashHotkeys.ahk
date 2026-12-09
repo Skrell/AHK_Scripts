@@ -28391,6 +28391,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::fonetic::phonetic
 ::foootball::football
 ::ofr::for
+::fro::for
 ::fora::for a
 ::forbad::forbade
 ::foreward::foreword
