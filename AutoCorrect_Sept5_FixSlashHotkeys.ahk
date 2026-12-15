@@ -528,8 +528,10 @@ Global k_measureThickness                                    := 3
 ; +----------------------------------------------------------------------------+
 Global StopAutoFix                                           := False
 Global X_PriorPriorHotKey                                    :=
-; True only when an observed capital at word start blocks generic replacements.
+; Whether capitalization or a Backspace edit blocks pattern hotstrings.
 Global hs_PatternMatchBlocked                                := False
+; A Backspace edit suppresses patterns through the next delimiter.
+Global hs_PatternWordEdited                                  := False
 ; Characters typed since a delimiter or context reset; zero checks the next initial.
 Global hs_PatternWordLength                                  := 0
 ; Whether the first tracked word character was uppercase; later capitals do not count.
@@ -1742,12 +1744,19 @@ _RegisterPatternHotstringTrackingHotkeys() {
         Hotkey, % "~" . keyName, PatternHotstringCharacter, On
 }
 
-; After a click/navigation, classify the next newly typed character as an initial.
-; Resetting to -1 would skip its case check and let a first word like Deepin change.
-_ResetPatternHotstringWordCase() {
-    global hs_PatternMatchBlocked, hs_PatternWordLength, hs_PatternWordStartsUpper
+; Protect the word being edited via Backspace until its ending is processed.
+_MarkPatternHotstringWordEdited() {
+    global hs_PatternMatchBlocked, hs_PatternWordEdited
 
-    hs_PatternMatchBlocked    := False
+    hs_PatternMatchBlocked := True
+    hs_PatternWordEdited   := True
+}
+
+; After a click/navigation, check the next typed initial while retaining any edit guard.
+_ResetPatternHotstringWordCase() {
+    global hs_PatternMatchBlocked, hs_PatternWordEdited, hs_PatternWordLength, hs_PatternWordStartsUpper
+
+    hs_PatternMatchBlocked    := hs_PatternWordEdited
     hs_PatternWordLength      := 0
     hs_PatternWordStartsUpper := False
 }
@@ -1845,7 +1854,7 @@ The 0 is an unused vkCode placeholder: isBoundary = True handles the delimiter a
 Earlier letter hotkeys set the capitalization block BEFORE Space's hotstring eligibility check.
 Whole-word rules check ShouldRunAnyHotstringAutoCorrect() directly; the capitalization flag does not govern them.
 LL_KeyboardHook handles temporary key blocking; it does not maintain capitalization state.
-Clearing hs_PatternMatchBlocked removes only the capitalization restriction; application/control exclusions still apply.
+Even when hs_PatternMatchBlocked clears, the usual application and control exclusions still apply.
 This is a source-based trace; live typing timing remains untested.
 
 */
@@ -1865,24 +1874,24 @@ _TrackPatternHotstringWordCase(vkCode, isBoundary, shiftDown := False) {
     static VK_SHIFT       := 0x10  ; Generic Shift code; represents either left or right Shift.
     static VK_Z           := 0x5A  ; Z key; end of the letter/input range; codes between 9 and A are unused.
 
-    global hs_PatternMatchBlocked, hs_PatternWordLength, hs_PatternWordStartsUpper
+    global hs_PatternMatchBlocked, hs_PatternWordEdited, hs_PatternWordLength, hs_PatternWordStartsUpper
 
     if (isBoundary) {
-        ; Ending rules still evaluate the initial capital of the word just finished.
-        hs_PatternMatchBlocked    := hs_PatternWordStartsUpper
+        ; Hold the finished word's block for hotstrings triggered by this delimiter.
+        hs_PatternMatchBlocked    := hs_PatternWordStartsUpper || hs_PatternWordEdited
+        hs_PatternWordEdited      := False
         hs_PatternWordLength      := 0
         hs_PatternWordStartsUpper := False
         return
     }
 
     if (vkCode = VK_BACKSPACE) {
-        ; Backspacing inside a tracked word keeps its initial-letter case.
-        ; Deleting that first letter clears the capital instead of blocking edits.
+        _MarkPatternHotstringWordEdited()
+        ; Retain the tracked initial's case until Backspace deletes it.
         if (hs_PatternWordLength > 0) {
             hs_PatternWordLength -= 1
             if (hs_PatternWordLength = 0)
                 hs_PatternWordStartsUpper := False
-            hs_PatternMatchBlocked := hs_PatternWordStartsUpper
         } else {
             _ResetPatternHotstringWordCase()
         }
@@ -1899,7 +1908,7 @@ _TrackPatternHotstringWordCase(vkCode, isBoundary, shiftDown := False) {
             hs_PatternWordStartsUpper := (shiftDown != GetKeyState("CapsLock", "T"))
         }
         hs_PatternWordLength += 1
-        hs_PatternMatchBlocked := hs_PatternWordStartsUpper
+        hs_PatternMatchBlocked := hs_PatternWordStartsUpper || hs_PatternWordEdited
         return
     }
 
@@ -1909,11 +1918,11 @@ _TrackPatternHotstringWordCase(vkCode, isBoundary, shiftDown := False) {
 
     if ((vkCode >= VK_0 && vkCode <= VK_9) || (vkCode >= VK_NUMPAD0 && vkCode <= VK_NUMPAD9)) {
         hs_PatternWordLength += 1
-        hs_PatternMatchBlocked := hs_PatternWordStartsUpper
+        hs_PatternMatchBlocked := hs_PatternWordStartsUpper || hs_PatternWordEdited
         return
     }
 
-    ; Navigation discards old text; the next typed initial decides the new block.
+    ; Navigation resets the initial-letter check while retaining any edit guard.
     _ResetPatternHotstringWordCase()
 }
 
@@ -5840,8 +5849,64 @@ _SwapSelectedBooleanLiteral() {
     StopAutoFix := False
 Return
 
-; Open a highlighted folder or select a highlighted file in Explorer.
-; Preserve the selected text and UNC prefixes; accept forward/repeated slashes.
+; Find the first existing Windows directory path or file URL in the selected text.
+_FindSelectedDirectoryPath(selectedText) {
+    static driveRoot := "(?i:[a-z]):[\\/]+"
+    static networkRoot := "[^\x00-\x20\\/:*?""<>|]+[\\/]+(?=[^\x00-\x20\\/:*?""<>|])"
+    rootPattern := "(?<![\w\\/])" . driveRoot
+        . "|(?<![\w:\\/])(?:\\\\|//)" . networkRoot
+        . "|(?<![\w\\/])(?i:file://)(?:(?:/|(?i:localhost/))" . driveRoot . "|" . networkRoot . ")"
+    static suffixPattern := "[ ,;'()\[\]{}\x60][^ ,;'()\[\]{}\x60]*$"
+    endPattern := "[\x00-\x1F:""<>|?*]|" . rootPattern
+    scanPos := 1
+    while (rootPos := RegExMatch(selectedText, rootPattern, pathRoot, scanPos)) {
+        bodyPos := rootPos + StrLen(pathRoot)
+        endPos := RegExMatch(selectedText, endPattern, , bodyPos)
+        candidate := RTrim(endPos ? SubStr(selectedText, rootPos, endPos - rootPos) : SubStr(selectedText, rootPos), " ")
+        minLen := StrLen(pathRoot) + (RegExMatch(pathRoot, driveRoot . "$") ? 0 : 1)
+
+        ; Try the longest spelling first so spaces and punctuation in names survive.
+        while (StrLen(candidate) >= minLen) {
+            directory := _NormalizeSelectedPath(candidate)
+            attrs := directory != "" ? FileExist(directory) : ""
+            if (attrs) {
+                if InStr(attrs, "D")
+                    return directory
+                break  ; A recognized file is not an embedded directory.
+            }
+
+            ; Remove trailing sentence punctuation or one suffix at a text boundary.
+            cutPos := RegExMatch(candidate, "[.!]$")
+            if (!cutPos)
+                cutPos := RegExMatch(candidate, suffixPattern)
+            if (cutPos <= minLen)
+                break
+            candidate := RTrim(SubStr(candidate, 1, cutPos - 1), " ")
+        }
+
+        if (!endPos)
+            break
+        scanPos := endPos
+    }
+    return ""
+}
+
+; Convert file URLs or normalize slashes while keeping the two leading UNC slashes.
+_NormalizeSelectedPath(path) {
+    if RegExMatch(path, "i)^file:") {
+        ; Decode before normalizing separators. Pass only literal paths to FileExist.
+        if RegExMatch(path, "[\x00-\x1F""<>|?*]")
+            return ""
+        decodedPath := _NormalizeExplorerNavigationUrl(path)
+        return RegExMatch(decodedPath, "[\x00-\x1F""<>|?*]") ? "" : decodedPath
+    }
+    path := StrReplace(path, "/", "\")
+    isUncPath := (SubStr(path, 1, 2) = "\\")
+    path := RegExReplace(path, "\\+", "\")
+    return isUncPath ? "\" . path : path
+}
+
+; Open a selected file or folder, or extract the first existing directory from text.
 _OpenSelectedPath() {
     global StopAutoFix
 
@@ -5853,7 +5918,7 @@ _OpenSelectedPath() {
     try {
         ; Defer modifier synchronization to the finalizer so copy failures and
         ; clipboard restoration also finish through the existing unstick logic.
-        selectedPath := Clip("", "", "", "", targetWindowId)
+        selectedText := Clip("", "", "", "", targetWindowId)
 
         ; Do not reassert held modifiers and then move focus away from the
         ; window that owns their deferred cleanup. Finish the physical chord
@@ -5885,27 +5950,22 @@ _OpenSelectedPath() {
         }
     }
 
-    selectedPath := Trim(selectedPath, " `t`r`n")
+    ; First honor a selection that is itself one file or folder path or URL.
+    selectedPath := Trim(selectedText, " `t`r`n")
     ; Remove matching surrounding quotes commonly included when copying a path.
     quoteChar := SubStr(selectedPath, 1, 1)
     if (StrLen(selectedPath) >= 2 && (quoteChar = """" || quoteChar = "'") && SubStr(selectedPath, 0) = quoteChar)
         selectedPath := Trim(SubStr(selectedPath, 2, StrLen(selectedPath) - 2), " `t`r`n")
 
-    if (selectedPath = "" || InStr(selectedPath, "`n") || InStr(selectedPath, "`r")) {
-        MsgBox, 48, Open selected path, Highlight one file or folder path first.
-        return
-    }
-
-    selectedPath := StrReplace(selectedPath, "/", "\")
-    isUncPath := (SubStr(selectedPath, 1, 2) = "\\")
-    selectedPath := RegExReplace(selectedPath, "\\+", "\")
-    if (isUncPath)
-        selectedPath := "\" . selectedPath
-
-    pathAttrs := FileExist(selectedPath)
+    selectedPath := _NormalizeSelectedPath(selectedPath)
+    pathAttrs := (selectedPath != "" && !RegExMatch(selectedPath, "[\x00-\x1F]")) ? FileExist(selectedPath) : ""
     if (!pathAttrs) {
-        MsgBox, 48, Open selected path, % "File or folder not found:`n" . selectedPath
-        return
+        selectedPath := _FindSelectedDirectoryPath(selectedText)
+        if (selectedPath = "") {
+            MsgBox, 48, Open selected path, No existing directory path found in the selected text.
+            return
+        }
+        pathAttrs := "D"
     }
 
     ; Pass the path separately to the Windows shell so spaces stay part of it.
@@ -5919,7 +5979,7 @@ _OpenSelectedPath() {
         MsgBox, 48, Open selected path, % "Windows could not open:`n" . selectedPath . "`nShell error: " . openResult
 }
 
-; Ctrl+Alt+O opens a highlighted folder or selects a highlighted file in Explorer.
+; Ctrl+Alt+O opens the first directory from selected text or selects a standalone file in Explorer.
 ^!o::
     KeyWait, o, T0.25
     _OpenSelectedPath()
@@ -6211,8 +6271,10 @@ Return
 Return
 
 ~*Backspace::
-    if (!blockKeys)
+    if (!blockKeys) {
+        _MarkPatternHotstringWordEdited()
         _ResetPatternHotstringWordCase()
+    }
 Return
 
 ~*Ctrl::
@@ -6260,6 +6322,8 @@ Return
 Return
 
 ~^Backspace::
+    if (!blockKeys)
+        _MarkPatternHotstringWordEdited()
     _ResetPatternHotstringWordCase()
     CancelTbcTypingFixes(True, True)
     _ResetFixSlashStringTracking()
@@ -25309,8 +25373,8 @@ Clearing hs_PatternMatchBlocked removes only the capitalization restriction; app
 This is a source-based trace; live typing timing remains untested.
 
 */
-; Generic rules skip a typed initial capital until its delimiter is processed.
-; After a context reset, classify the next typed initial instead of skipping its case.
+; Pattern rules skip capital-initial and Backspace-edited words through their delimiter.
+; The next word is checked using its own initial.
 ; Whole-word rules keep using ShouldRunAnyHotstringAutoCorrect().
 ShouldRunPatternHotstringAutoCorrect() {
     global hs_PatternMatchBlocked
@@ -27119,10 +27183,8 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::em::me
 ::db::dB
 ; Specific whole-word corrections take priority over generic rules at the same ending event.
-#If ShouldRunAnyHotstringAutoCorrect()
 ; ::uccessfully::successfully
 ; Specific line/lines misspellings; preserve valid lien/liens and alien/aliens.
-#If ShouldRunAnyHotstringAutoCorrect()
 ; ::airlien::airline
 ; ::airliens::airlines
 ; ::baselien::baseline
@@ -27146,16 +27208,13 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ; ::pipelien::pipeline
 ; ::timelien::timeline
 ; Wait for the word ending: "occuranc" must not expand before the final "e".
-#If ShouldRunAnyHotstringAutoCorrect()
 ::occuranc::occurrence
 ::occurance::occurrence
 ::occurances::occurrences
 ; Wait for complete words: "recie" -> "recipe", "reciept" -> "receipt".
-#If ShouldRunAnyHotstringAutoCorrect()
 ::reciept::receipt
 ::reciepts::receipts
 ; Specific any-word misspellings; preserve valid nay and naysayer.
-#If ShouldRunAnyHotstringAutoCorrect()
 ::naybody::anybody
 ::naymore::anymore
 ; ::nayone::anyone
@@ -27163,7 +27222,6 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::naytime::anytime
 ::nayway::anyway
 ::naywhere::anywhere
-#If ShouldRunAnyHotstringAutoCorrect()
 ::cmakel::CMakeLists.txt
 ::cmaket::CMakeLists.txt
 ::unfo::unfortunately,
@@ -27174,16 +27232,13 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::prive::privilege
 ::envi::environment
 ::simult::simultaneous
-#If ShouldRunAnyHotstringAutoCorrect()
 ::methodo::methodology
 ::orthog::orthogonal
 ; Preserve the complete missing-letter forms without using the ambiguous short prefixes.
-#If ShouldRunAnyHotstringAutoCorrect()
 ::specfiable::specifiable
 ::speciiable::specifiable
 ; Specific load misspellings; preserve internal olad/loda in correctly spelled words.
 ; The screened ending-only loda rule covers loda/downloda/uploda/reloda.
-#If ShouldRunAnyHotstringAutoCorrect()
 ::downlodaable::downloadable
 ; ::downlodaed::downloaded
 ; ::downlodaing::downloading
@@ -27207,7 +27262,6 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ;------------------------------------------------------------------------------
 ; Common Misspellings - the main list
 ;------------------------------------------------------------------------------
-#If ShouldRunAnyHotstringAutoCorrect()
 ::fullfill::fulfill
 ::requiremts::requirement
 ::requireement::requirement
@@ -28273,6 +28327,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::epsidoe::episode
 ::equippment::equipment
 ::equitorial::equatorial
+::equiavlent::equivalent
 ::equivalant::equivalent
 ::equivelant::equivalent
 ::equivelent::equivalent
@@ -30215,6 +30270,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::wereabouts::whereabouts
 ::werre::were
 ::wether::weather
+::weve::we've
 ::whant::want
 ::whants::wants
 ::whent he::when the
@@ -30407,6 +30463,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::intesreting::interesting
 ::releated::related
 ::confusgin::confusing
+::no your::on your
 ::your a::you're a
 ::your an::you're an
 ::your her::you're her
@@ -30560,7 +30617,6 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ;------------------------------------------------------------------------------
 ; Generated whole-word corrections
 ;------------------------------------------------------------------------------
-#If ShouldRunAnyHotstringAutoCorrect()
 #include %A_ScriptDir%\GeneratedWords_filtered.ahk
 
 ;------------------------------------------------------------------------------
@@ -30582,7 +30638,6 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 :?:succesfsul::successful
 :?:successufl::successful
 :?:successflu::successful
-#If ShouldRunPatternHotstringAutoCorrect()
 :?:sccessfully::successfully
 :?:sucessfully::successfully
 :?:succssfully::successfully
@@ -30650,7 +30705,6 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 :?:iosn::ions
 :?:gbps::Gbps
 :?:gpbs::Gbps
-#If ShouldRunPatternHotstringAutoCorrect()
 :?:iaion::iation
 :?:cims::cisms
 :?:lyl::lly
@@ -30696,6 +30750,8 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 :?:cylt::ctly
 ; direcytl -> directly
 :?:cytl::ctly
+; repositiroes -> repositories
+:?:iroes::ories
 ;------------------------------------------------------------------------------
 ; Word beginnings
 ;------------------------------------------------------------------------------
@@ -30761,9 +30817,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 :*:neigbor::neighbour
 :*:noticibl::noticeabl
 :*:ocasion::occasion
-#If ShouldRunPatternHotstringAutoCorrect()
 :*:priveledg::privileg
-#If ShouldRunPatternHotstringAutoCorrect()
 :*:recived::received
 :*:reciver::receiver
 :*:recepient::recipient
@@ -30778,10 +30832,8 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 :*:supercede::supersede
 :*:superceed::supersede
 :*:weild::wield
-#If ShouldRunPatternHotstringAutoCorrect()
 :*:soem::some
 :*:seom::some
-#If ShouldRunPatternHotstringAutoCorrect()
 :*:follwo::follow
 :*:ncorrect::incorrect
 :*:icorrect::incorrect
@@ -30797,12 +30849,10 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 :*:incorerct::incorrect
 :*:incorrcet::incorrect
 :*:incorretc::incorrect
-#If ShouldRunPatternHotstringAutoCorrect()
 :*:pecifi::specifi
 :*:secifi::specifi
 :*:spcifi::specifi
 :*:speifi::specifi
-#If ShouldRunPatternHotstringAutoCorrect()
 :*:psecifi::specifi
 :*:sepcifi::specifi
 :*:spceifi::specifi
@@ -30874,7 +30924,6 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 :?*:sgin::sign  ; Covers subcatagories and catagories.
 :?*:fortuante::fortunate  ; Covers subcatagories and catagories.
 :?*:laod::load
-#If ShouldRunPatternHotstringAutoCorrect()
 :?*:isntall::install
 :?*:insatll::install
 :?*:istall::install
@@ -30887,9 +30936,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ;------------------------------------------------------------------------------
 ; Screened generic patterns - preserve their selection order
 ;------------------------------------------------------------------------------
-#If ShouldRunPatternHotstringAutoCorrect()
 #include %A_ScriptDir%\GeneratedWords_ScreenedRules.ahk
-#If ShouldRunPatternHotstringAutoCorrect()
 :?:emnt::ment
 :?:ign::ing
 :?:oen::one
