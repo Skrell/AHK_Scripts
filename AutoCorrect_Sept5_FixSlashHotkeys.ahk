@@ -742,6 +742,8 @@ Global explorerShiftClickTraceId                             := 0
 Global explorerShiftClickTracePostReleaseStep                := 0
 ; Stores the tick count captured at the diagnostic button-down event.
 Global explorerShiftClickTraceStartTick                      := 0
+; Extra time for strict dialog navigation when its file view visibly reports loading.
+Global k_explorerCtrlAddDialogLoadingGraceMs                 := 250
 ; Fast fallback polling used by changed-path requests without Explorer navigation
 ; events, including confirmed #32770 file dialogs.
 Global k_explorerCtrlAddFastPathPollMs                       := 15
@@ -11007,10 +11009,9 @@ EnsureFocusedCtrlTarget(hwndTop, ctrlNN, totalMs := 60, refocusEveryMs := 15, to
     return EnsureFocusedCtrlNN(hwndTop, ctrlNN, totalMs, refocusEveryMs)
 }
 
-; Capture the first non-header click on an Explorer/file-dialog DirectUI Items
-; View and return that immutable snapshot only when the next physical click
-; matches the same HWND and CtrlNN within Windows' double-click limits.
-_CaptureExplorerDirectUIDoubleClick(hwnd, windowClass, ctrlNN, x, y, initialPath, isColumnHeader := False) {
+; Pair two presses in the same DirectUI Items View within the system double-click limits.
+; A dialog can reuse an earlier folder reading from the same native file view.
+_CaptureExplorerDirectUIDoubleClick(hwnd, windowClass, ctrlNN, x, y, clickId, initialPath, isColumnHeader := False) {
     global k_DoubleClickTime
     static firstClick := ""
 
@@ -11042,13 +11043,44 @@ _CaptureExplorerDirectUIDoubleClick(hwnd, windowClass, ctrlNN, x, y, initialPath
         }
     }
 
+    initialViewHwnd := 0
+    if (windowClass == "#32770" && initialPath = "") {
+        requestOwner := _ExplorerCtrlAddState()
+        request      := requestOwner.current
+        baseline     := request.dialogFolderSnapshot
+        ; Reuse the earlier path only for the next press in the same visible native view.
+        if (request.hwnd == hwnd && IsObject(baseline)
+         && clickId == baseline.clickId + 1 && ctrlNN == baseline.ctrlNN
+         && IsForegroundWindow(hwnd)) {
+            ControlGet, currentViewHwnd, Hwnd,, %ctrlNN%, ahk_id %hwnd%
+            if (currentViewHwnd == baseline.viewHwnd && IsForegroundWindow(hwnd)
+             && DllCall("user32\IsWindowVisible", "Ptr", currentViewHwnd, "Int")
+             && request.id == requestOwner.current.id) {
+                initialPath     := baseline.path
+                initialViewHwnd := currentViewHwnd
+            }
+        }
+    }
+
+    ; Publish only while this press still owns the click tracker.
+    priorCritical := A_IsCritical
+    Critical, On
+    if (clickId != _SysListViewBlankClickState().id) {
+        Critical, %priorCritical%
+        return ""
+    }
     firstClick := { ctrlNN: ctrlNN
                   , hwnd: hwnd
                   , initialPath: initialPath
+                  , initialViewHwnd: initialViewHwnd
                   , tick: currentTick
                   , windowClass: windowClass
                   , x: x
                   , y: y }
+    Critical, %priorCritical%
+    if (initialViewHwnd)
+        _DebugTrace_ExplorerCtrlAdd("dialog_first_click_baseline_reused"
+            , "hwnd=" . hwnd . " viewHwnd=" . initialViewHwnd . " path=[" . initialPath . "]", False, 0)
     return ""
 }
 
@@ -11809,11 +11841,9 @@ _GetExplorerCtrlAddRequestPath(targetHwnd, windowClass, requestId, ByRef request
 
     ; Include observer setup and cleanup in the complete resolver-call duration.
     pathCallStartTick := A_TickCount
-    currentRequest := requestOwner.current
-    preferredResolver := currentRequest.locationResolver
+    preferredResolver := requestOwner.current.locationResolver
     if (windowClass == "#32770") {
-        location    := _ResolveDialogFolderLocation(targetHwnd, preferredResolver, requestId
-            , , currentRequest.deadlineTick)
+        location    := _ResolveDialogFolderLocation(targetHwnd, preferredResolver, requestId)
         currentPath := location.path
         resolver    := location.resolver
     }
@@ -11879,6 +11909,10 @@ _CreateExplorerCtrlAddRequest() {
     request.allowPathlessContentReady            := False
     ; Latest tick at which the pending request may call SendCtrlAdd().
     request.deadlineTick                         := 0
+    ; Folder reported when this navigation request confirmed a path change.
+    request.destinationPath                      := ""
+    ; Native file view present when the destination path was read.
+    request.destinationViewHwnd                  := 0
     ; True after CabinetWClass proves Details mode for this request. Later retries
     ; reuse only this positive result while still resolving current UIA content.
     request.detailsConfirmed                     := False
@@ -11889,6 +11923,10 @@ _CreateExplorerCtrlAddRequest() {
     request.detailsOnlySendPending               := False
     ; Diagnostic reason returned by the successful CabinetWClass Details check.
     request.detailsReason                        := ""
+    ; Path verified for a ready dialog view before a later click can use it.
+    request.dialogFolderSnapshot                 := ""
+    ; True once this strict dialog navigation request checks for a loading message.
+    request.dialogLoadingProbeMade                           := False
     ; Earliest tick when a startup or Refresh Details/content probe may begin.
     request.earliestContentProbeTick             := 0
     ; Shorter directory-path polling interval used during every changed-path
@@ -11904,6 +11942,8 @@ _CreateExplorerCtrlAddRequest() {
     ; Directory reported before a path-changing navigation click. The timer requires
     ; GetExplorerPath() to return a different nonempty directory before sampling UIA.
     request.initialPath                          := ""
+    ; Native view that owned an earlier path used as the double-click baseline.
+    request.initialViewHwnd                      := 0
     ; Directory source that most recently succeeded for this request. A #32770 timer
     ; retries that source first instead of repeating a known-failing native/message probe.
     request.locationResolver                     := ""
@@ -11935,7 +11975,7 @@ _CreateExplorerCtrlAddRequest() {
     ; authorizing its Details/content result. Startup Explorer/file-dialog requests
     ; use this condition.
     request.requireStablePath                    := False
-    ; Keyboard navigation requires a reported destination path even in file dialogs.
+    ; Keyboard and file-dialog double-click requests require a reported folder change.
     request.requireStrictPathChange              := False
     ; False only for header-navigation requests, whose completed column adjustment
     ; must not restore a previously focused SysTreeView32 control.
@@ -11950,6 +11990,8 @@ _CreateExplorerCtrlAddRequest() {
     ; Tick when the current request was published, used only to report elapsed
     ; request timing in the buffered Explorer CtrlAdd trace.
     request.startTick                            := 0
+    ; Press ID at request creation, checked before saving a folder for the next click.
+    request.startClickId                         := 0
     ; Prevents repeated native-path comparisons for the same unchanged toolbar
     ; baseline; this exists only to keep diagnostic tracing bounded per request.
     request.toolbarBaselineCrosscheckMade        := False
@@ -11975,6 +12017,66 @@ _ExplorerCtrlAddState() {
 }
 
 
+/*
+OPEN/SAVE DIALOG COLUMN ALIGNMENT - DESKTOP TO REPORTS
+Illustrative example. Timer delays are requested intervals.
+
+TIME                  EVENT AND CALL STACK
+  |
+  |  Dialog opens     Windows foreground event
+  |                   `-- OnWinActiveChange()
+  |                       |-- ClassifyDialog32770() -> file_dialog
+  |                       `-- _RequestExplorerCtrlAdd() queues A (startup alignment)
+  |
+  |  +50 ms           RunExplorerCtrlAddWhenReady -> _RunExplorerCtrlAddWhenReady(A)
+  |                   |-- _GetExplorerCtrlAddRequestPath() -> Desktop
+  |                   |   |-- _ResolveDialogFolderLocation() reads Desktop from the address bar
+  |                   |   `-- Saves request.locationResolver = "dialog_toolbar_text"
+  |                   `-- _ScheduleExplorerCtrlAddRetry() requests a second read
+  |
+  |  +50 ms           Same timer -> _RunExplorerCtrlAddWhenReady(A)
+  |                   |-- _GetExplorerCtrlAddRequestPath() -> Desktop again
+  |                   |   |-- _ResolveDialogFolderLocation() tries "dialog_toolbar_text" first
+  |                   |   `-- Reads the address bar again -> fresh Desktop
+  |                   |-- Compares fresh Desktop with request.previousPath -> match
+  |                   |-- _ProbeExplorerDetailsViewState() -> V0 ready
+  |                   |-- Rechecks folder -> Desktop
+  |                   |-- Saves dialogFolderSnapshot {path: Desktop, viewHwnd: V0}
+  |                   `-- SendCtrlAdd() -> A aligns Desktop
+  |
+  |  First press      ~LButton -> _ProcessLButton() -> _RunLButtonGesture()
+  |                   |-- GetExplorerPath() -> "" in this example
+  |                   `-- _CaptureExplorerDirectUIDoubleClick()
+  |                       `-- Same dialog and V0 -> reuse saved Desktop path
+  |
+  |  Second press     ~LButton -> _ProcessLButton() -> _RunLButtonGesture()
+  |                   |-- _CaptureExplorerDirectUIDoubleClick()
+  |                   |   `-- Returns saved first-press record (Desktop, V0)
+  |                   `-- _HandleLButtonDoubleClick()
+  |                       |-- Waits for button release
+  |                       `-- _RequestExplorerCtrlAdd() queues B (navigation alignment)
+  |                           Uses initialPath = Desktop, initialViewHwnd = V0
+  |
+  |  +1 ms requested  Same timer -> _RunExplorerCtrlAddWhenReady(B)
+  |                   |-- _GetExplorerCtrlAddRequestPath() -> "" while navigating
+  |                   `-- _ScheduleExplorerCtrlAddRetry() -> return
+  |
+  |  Near deadline    Same timer -> _RunExplorerCtrlAddWhenReady(B)
+  |                   |-- Destination still unreadable with up to 150 ms left
+  |                   |-- _ProbeDialogNavigationLoading() once -> "Working on it..." found
+  |                   |-- Adds 250 ms to the original path deadline
+  |                   `-- _ScheduleExplorerCtrlAddRetry() -> return
+  |
+  |  Later retry      Same timer -> _RunExplorerCtrlAddWhenReady(B)
+  |                   |-- If the path stays empty through the extended deadline
+  |                   |   `-- Logs path_unavailable_at_deadline -> return
+  |                   |-- Folder changed to Reports and view changed to V1
+  |                   |-- Starts a fresh 1,200 ms view-readiness window
+  |                   |-- _ProbeExplorerDetailsViewState() -> V1 ready
+  |                   |-- _ResolveCtrlAddTargetForSend() -> V1 still current
+  v                   `-- SendCtrlAdd() -> B aligns Reports
+*/
+
 ; Start or replace one non-blocking Explorer CtrlAdd request for CabinetWClass
 ; or #32770. The single pending slot intentionally debounces these scenarios:
 ; 1. First activation: require the same nonempty path twice before probing the
@@ -11982,8 +12084,9 @@ _ExplorerCtrlAddState() {
 ;    visible UIA content when every folder-identity backend returns empty.
 ; 2. Back, Forward, Up, breadcrumb, Quick Access/SysTreeView32, and generic
 ;    file-view double-click navigation normally require a nonempty path different
-;    from initialPath. A confirmed #32770 request may use Details/content state
-;    when its post-click path remains unavailable after the short guard.
+;    from initialPath. Non-strict #32770 requests may use Details/content state
+;    if the destination path stays unavailable. File-dialog double-clicks wait
+;    for a reported folder change.
 ; 3. Folder-navigation requests wait for verified Details/content evidence. They
 ;    do not make pre-probe, Details-only, or best-effort sends, so visible
 ;    "Working on it..." state and stale content cannot authorize alignment.
@@ -12002,7 +12105,7 @@ _ExplorerCtrlAddState() {
 ; Event-backed CabinetWClass path changes wake from NavigateComplete2; a bounded
 ; watchdog and every #32770 request retain polling. A newer call replaces the one
 ; pending request, and its request ID prevents stale callbacks from publishing.
-_RequestExplorerCtrlAdd(hwnd, windowClass, sourceCtrlNN := "", delayMs := 0, initialPath := "", requirePathChange := False, requireStablePath := False, minimumContentProbeDelayMs := 0, restoreTreeFocus := True, allowBestEffortSend := False, allowPathlessContentReady := False, requireStrictPathChange := False) {
+_RequestExplorerCtrlAdd(hwnd, windowClass, sourceCtrlNN := "", delayMs := 0, initialPath := "", requirePathChange := False, requireStablePath := False, minimumContentProbeDelayMs := 0, restoreTreeFocus := True, allowBestEffortSend := False, allowPathlessContentReady := False, requireStrictPathChange := False, initialViewHwnd := 0) {
     global debugTraceExplorerCtrlAddRequestOpen
     global k_explorerCtrlAddFastPathPollMs
     global k_explorerCtrlAddFastPathWindowMs
@@ -12092,6 +12195,7 @@ _RequestExplorerCtrlAdd(hwnd, windowClass, sourceCtrlNN := "", delayMs := 0, ini
     request.fastPathPollUntilTick                := requestFastPathPollUntilTick
     request.hwnd                                 := hwnd
     request.initialPath                          := initialPath
+    request.initialViewHwnd                      := initialViewHwnd
     request.navigationGeneration                 := requestNavigationGeneration
     request.nextNavigationFallbackTick           := requestNextNavigationFallbackTick
     request.pathChangeConfirmed                  := !requirePathChange
@@ -12101,6 +12205,7 @@ _RequestExplorerCtrlAdd(hwnd, windowClass, sourceCtrlNN := "", delayMs := 0, ini
     request.requireStrictPathChange              := requireStrictPathChange
     request.restoreTreeFocus                     := restoreTreeFocus
     request.startTick                            := requestStartTick
+    request.startClickId                         := _SysListViewBlankClickState().id
     request.sourceCtrlNN                         := sourceCtrlNN
     request.stablePathConfirmed                  := !requireStablePath
     request.usesNavigationEvents                 := useNavigationEvents
@@ -12279,7 +12384,7 @@ _RunExplorerCtrlAddWhenReady(request) {
     requestAllowPathlessContentReady  := request.allowPathlessContentReady
     ; Copies the target window class so class-specific readiness and send behavior stays tied to this request.
     requestWindowClass                := request.windowClass
-    ; Copies the absolute timeout tick so this callback cannot extend the request's bounded lifetime.
+    ; Copies the current deadline for this callback's path and readiness checks.
     requestDeadlineTick               := request.deadlineTick
     ; Copies the Details-view confirmation so later probes can reuse established evidence instead of repeating work.
     requestDetailsConfirmed           := request.detailsConfirmed
@@ -12313,7 +12418,7 @@ _RunExplorerCtrlAddWhenReady(request) {
     requestRequiresPathChange         := request.requirePathChange
     ; Copies the stable-path requirement so sending waits for two matching startup samples when that guard is required.
     requestRequiresStablePath         := request.requireStablePath
-    ; Keep keyboard navigation gated on a reported destination path.
+    ; Strict requests keep polling while the destination path is unavailable.
     requestRequiresStrictPathChange   := request.requireStrictPathChange
     ; Copies the tree-focus restoration policy so a tree-originated request can return focus after alignment.
     requestRestoreTreeFocus           := request.restoreTreeFocus
@@ -12533,19 +12638,23 @@ _RunExplorerCtrlAddWhenReady(request) {
             requestNavigationGeneration                      := request.navigationGeneration
             requestNextNavigationFallbackTick                := request.nextNavigationFallbackTick
         }
+        navigationPathState := currentPath = ""
+            ? "unavailable"
+            : (currentPath = requestInitialPath ? "unchanged" : "changed")
+        destinationViewHwnd := 0
+        ; Associate the reported path with the current native file view.
+        if (navigationPathState == "changed" && requestWindowClass == "#32770" && requestSourceCtrlNN != "") {
+            ControlGet, destinationViewHwnd, Hwnd,, %requestSourceCtrlNN%, ahk_id %requestTargetHwnd%
+            ; An earlier baseline also needs a replacement view to prove this click navigated.
+            if (request.initialViewHwnd && (!destinationViewHwnd || destinationViewHwnd == request.initialViewHwnd))
+                navigationPathState := "view_unchanged"
+        }
         _DebugTrace_ExplorerCtrlAdd("path_probe"
             , "scenario=navigation elapsedMs=" . pathProbeElapsedMs
             . " source=" . pathProbeSource
             . " initialPath=[" . requestInitialPath . "]"
             . " currentPath=[" . currentPath . "]"
-            . " pathState=" . (currentPath = ""
-                ? "unavailable"
-                : (currentPath = requestInitialPath ? "unchanged" : "changed"))
-            , False, requestId)
-
-        navigationPathState := currentPath = ""
-            ? "unavailable"
-            : (currentPath = requestInitialPath ? "unchanged" : "changed")
+            . " pathState=" . navigationPathState, False, requestId)
 
         ; When two consecutive #32770 probes repeat the same toolbar text, compare
         ; it once with the direct dialog path sources. This trace-only cross-check
@@ -12613,6 +12722,48 @@ _RunExplorerCtrlAddWhenReady(request) {
                 . k_explorerCtrlAddTimeoutMs, False, requestId)
         }
         else if (navigationPathState != "changed") {
+            ; Ask once near expiry whether the dialog is still loading an unreadable destination.
+            remainingDialogPathMs := requestDeadlineTick - A_TickCount
+            if (navigationPathState == "unavailable" && requestWindowClass == "#32770"
+             && requestRequiresStrictPathChange && !request.dialogLoadingProbeMade
+             && remainingDialogPathMs > 0 && remainingDialogPathMs <= k_explorerCtrlAddPollUIATimeoutMs) {
+                Critical, On
+                if (requestId != requestOwner.current.id) {
+                    Critical, Off
+                    Return
+                }
+                request.dialogLoadingProbeMade := True
+                Critical, Off
+
+                dialogLoadingProbeStartTick := A_TickCount
+                dialogLoadingStatus := _ProbeDialogNavigationLoading(requestTargetHwnd, requestDeadlineTick)
+                dialogLoadingProbeElapsedMs := A_TickCount - dialogLoadingProbeStartTick
+
+                ; A slow probe can be superseded. Anchor any grace to the original deadline.
+                dialogPathGraceMs := 0
+                Critical, On
+                dialogLoadingProbeIsCurrent := (requestId == requestOwner.current.id)
+                if (dialogLoadingProbeIsCurrent && dialogLoadingStatus == "loading"
+                 && IsForegroundWindow(requestTargetHwnd)
+                 && A_TickCount < requestDeadlineTick + k_explorerCtrlAddDialogLoadingGraceMs) {
+                    dialogPathGraceMs := k_explorerCtrlAddDialogLoadingGraceMs
+                    requestDeadlineTick += dialogPathGraceMs
+                    request.deadlineTick := requestDeadlineTick
+                }
+                Critical, Off
+                if !dialogLoadingProbeIsCurrent {
+                    _DebugTrace_ExplorerCtrlAdd("request_aborted"
+                        , "reason=superseded_during_dialog_loading_probe currentRequestId=" . requestOwner.current.id
+                        , True, requestId)
+                    Return
+                }
+
+                _DebugTrace_ExplorerCtrlAdd("dialog_navigation_loading_probe"
+                    , "status=" . dialogLoadingStatus . " elapsedMs=" . dialogLoadingProbeElapsedMs
+                    . " graceMs=" . dialogPathGraceMs . " deadlineRemainingMs=" . (requestDeadlineTick - A_TickCount)
+                    , False, requestId)
+            }
+
             if (A_TickCount < requestDeadlineTick) {
                 if (requestUsesNavigationEvents) {
                     pathPollMs := Min(Max(1, requestNextNavigationFallbackTick - A_TickCount) , Max(1, requestDeadlineTick - A_TickCount))
@@ -12627,7 +12778,7 @@ _RunExplorerCtrlAddWhenReady(request) {
                         ? "path_unavailable"
                         : (requestUsesNavigationEvents
                             ? "path_unchanged_waiting_for_navigation_event"
-                            : "path_unchanged"))
+                            : "path_" . navigationPathState))
                     . " nextTimerMs=" . pathPollMs
                     , False, requestId)
                 if (requestUsesNavigationEvents)
@@ -12649,6 +12800,8 @@ _RunExplorerCtrlAddWhenReady(request) {
             request.deadlineTick        := A_TickCount + k_explorerCtrlAddTimeoutMs
             requestDeadlineTick                       := request.deadlineTick
             request.pathChangeConfirmed := True
+            request.destinationPath     := currentPath
+            request.destinationViewHwnd := destinationViewHwnd
             _DebugTrace_ExplorerCtrlAdd("path_change_confirmed"
                 , "currentPath=[" . currentPath . "] newContentDeadlineMs="
                 . k_explorerCtrlAddTimeoutMs, False, requestId)
@@ -12806,6 +12959,17 @@ _RunExplorerCtrlAddWhenReady(request) {
                 , "reason=request_deadline_after_content_probe"
                 . " deadlineElapsedMs=" . (A_TickCount - requestDeadlineTick)
                 . " probeElapsedMs=" . contentProbeElapsedMs
+                . " probeReason=" . contentProbe.reason
+                . " resolver=" . (contentProbe.HasKey("itemsViewResolver")
+                    ? contentProbe.itemsViewResolver : "unavailable")
+                . " resolutionReason=[" . (contentProbe.HasKey("itemsViewResolutionReason")
+                    ? contentProbe.itemsViewResolutionReason : "unavailable") . "]"
+                . " isDetailsViewMs=" . (contentProbe.HasKey("isDetailsViewElapsedMs")
+                    ? contentProbe.isDetailsViewElapsedMs : "unavailable")
+                . " itemsViewResolutionMs=" . (contentProbe.HasKey("itemsViewResolutionElapsedMs")
+                    ? contentProbe.itemsViewResolutionElapsedMs : "unavailable")
+                . " contentEvidenceLookupMs=" . (contentProbe.HasKey("contentEvidenceLookupElapsedMs")
+                    ? contentProbe.contentEvidenceLookupElapsedMs : "unavailable")
                 , True, requestId)
         Return
     }
@@ -13144,6 +13308,26 @@ _RunExplorerCtrlAddWhenReady(request) {
                 . " deadlineElapsedMs=" . (A_TickCount - requestDeadlineTick)
                 , True, requestId)
         Return
+    }
+
+    ; A request using an earlier path must dispatch to the replacement view that reported the change.
+    if (request.initialViewHwnd && (!IsObject(verifiedResolvedTarget)
+     || verifiedResolvedTarget.hwnd != request.destinationViewHwnd)) {
+        _DebugTrace_ExplorerCtrlAdd("request_aborted"
+            , "reason=dialog_destination_view_changed_before_dispatch", True, requestId)
+        Return
+    }
+
+    ; Keep the verified folder with the same native view for the next dialog press.
+    if (currentClass == "#32770" && !request.pathlessContentFallbackActive
+     && request.startClickId == _SysListViewBlankClickState().id
+     && IsObject(contentProbeResolvedTarget) && IsObject(verifiedResolvedTarget)
+     && verifiedResolvedTarget.hwnd == contentProbeResolvedTarget.hwnd
+     && (requestRequiresStablePath || verifiedResolvedTarget.hwnd == request.destinationViewHwnd)) {
+        dialogPath := requestRequiresStablePath ? request.previousPath : request.destinationPath
+        if (dialogPath != "")
+            request.dialogFolderSnapshot := {path: dialogPath, ctrlNN: verifiedResolvedTarget.ctrlNN
+                , viewHwnd: verifiedResolvedTarget.hwnd, clickId: request.startClickId}
     }
 
     ; Issue the alignment before synchronously flushing its terminal trace, so
@@ -14053,15 +14237,20 @@ _HandleLButtonDoubleClick(_winIdD, _winClassD, _winCtrlD, directUIClickKind, hea
     }
 
     if (_winClassD == "CabinetWClass" || _winClassD == "#32770") {
-        ; Every DirectUI shell double-click now uses its captured mouse-down
-        ; path and the shared changed-path plus Details/content proof. Keep
-        ; prevPath only as the legacy fallback for other shell controls.
+        ; Use the starting folder retained with the matched first click.
+        ; Legacy Explorer clicks can fall back to prevPath.
         doubleClickStartPath := IsObject(explorerDirectUIDoubleClick)
             ? explorerDirectUIDoubleClick.initialPath
             : (_winClassD == "#32770" ? "" : prevPath)
-        if (doubleClickStartPath != "" || _winClassD == "#32770")
+        if (doubleClickStartPath != "") {
+            initialViewHwnd := IsObject(explorerDirectUIDoubleClick) ? explorerDirectUIDoubleClick.initialViewHwnd : 0
             _RequestExplorerCtrlAdd(_winIdD, _winClassD, _winCtrlD, 0, doubleClickStartPath
-                , True, False, 0, True, False, False, _winClassD == "#32770")
+                , True, False, 0, True, False, False, _winClassD == "#32770", initialViewHwnd)
+        } else if (_winClassD == "#32770") {
+            _DebugTrace_ExplorerCtrlAdd("request_rejected"
+                , "reason=missing_initial_path hwnd=" . _winIdD . " class=" . _winClassD
+                . " sourceCtrlNN=[" . _winCtrlD . "] caller=_HandleLButtonDoubleClick", True, 0)
+        }
     }
     else {
         If InStr(_winCtrlD, "SysListView32", True) {
@@ -14317,7 +14506,7 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     ; folder, so exclude it from DirectUI double-click navigation detection.
     isExplorerDirectUIColumnHeader := (directUIClickKind == "header")
     explorerDirectUIDoubleClick    := _CaptureExplorerDirectUIDoubleClick(_winIdD, _winClassD, _winCtrlD
-        , lbX1, lbY1, navigationStartPath, isExplorerDirectUIColumnHeader || directUIClickKind == "unknown")
+        , lbX1, lbY1, listViewClick.id, navigationStartPath, isExplorerDirectUIColumnHeader || directUIClickKind == "unknown")
 
     ; If this press is aimed at a different top-level window, defer all UIA hit
     ; testing and column work until Windows completes the focus change.
@@ -14400,15 +14589,21 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
 
         ; Request post-unlock alignment only after release, since the send path rejects a held button.
         If !GetKeyState("LButton", "P") {
-            ; For an unlocked Explorer item, require the captured folder transition before requesting alignment.
+            ; Wait for a folder change before aligning after an item click.
             if (isExplorerDirectUIClick && directUIClickKind == "item") {
-                ; Prefer the first click's path because navigation can start on the second press.
+                ; Keep the matched first click's baseline when navigation starts on the second press.
                 doubleClickStartPath := IsObject(explorerDirectUIDoubleClick)
                                         ? explorerDirectUIDoubleClick.initialPath
                                         : (_winClassD == "#32770" ? "" : navigationStartPath)
-                if (doubleClickStartPath != "" || _winClassD == "#32770")
+                if (doubleClickStartPath != "") {
+                    initialViewHwnd := IsObject(explorerDirectUIDoubleClick) ? explorerDirectUIDoubleClick.initialViewHwnd : 0
                     _RequestExplorerCtrlAdd(_winIdD, _winClassD, _winCtrlD, 0, doubleClickStartPath
-                        , True, False, 0, True, False, False, _winClassD == "#32770")
+                        , True, False, 0, True, False, False, _winClassD == "#32770", initialViewHwnd)
+                } else if (_winClassD == "#32770") {
+                    _DebugTrace_ExplorerCtrlAdd("request_rejected"
+                        , "reason=missing_initial_path hwnd=" . _winIdD . " class=" . _winClassD
+                        . " sourceCtrlNN=[" . _winCtrlD . "] caller=_RunLButtonGesture", True, 0)
+                }
             }
             ; Use direct shell alignment for the remaining unlocked shell clicks after the item-navigation case.
             else if (_winClassD == "CabinetWClass" || _winClassD == "#32770") {
@@ -14648,7 +14843,8 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
             isItemClick                    := False
             isBlankSpaceExplorer           := False
             ; Clear the uncertain click candidate now that its header identity is known.
-            _CaptureExplorerDirectUIDoubleClick(_winIdD, _winClassD, _winCtrlD, lbX1, lbY1, navigationStartPath, True)
+            _CaptureExplorerDirectUIDoubleClick(_winIdD, _winClassD, _winCtrlD, lbX1, lbY1
+                , listViewClick.id, navigationStartPath, True)
         }
     }
 
@@ -14881,6 +15077,41 @@ _FindExplorerLoadingMessageChildren(itemsEl, targetHwnd, requestId, uiaDeadlineT
     return resultEl
 }
 ; END removable Explorer loading-search experiment.
+
+; Look for a loading message in the dialog's file view before testing Details mode.
+_ProbeDialogNavigationLoading(dlgHwnd, pathDeadlineTick) {
+    global UIA
+    global k_explorerCtrlAddPollUIATimeoutMs, k_explorerItemsViewLoadingCondition
+
+    transactionTimeout := Min(k_explorerCtrlAddPollUIATimeoutMs, pathDeadlineTick - A_TickCount)
+    if (transactionTimeout <= 0 || !IsObject(UIA))
+        return "unavailable"
+
+    priorConnectionTimeout  := ""
+    priorTransactionTimeout := ""
+    try {
+        priorConnectionTimeout  := UIA.ConnectionTimeout
+        priorTransactionTimeout := UIA.TransactionTimeout
+        if (!ResolveExplorerItemsView(dlgHwnd, itemsEl, transactionTimeout, pathDeadlineTick, False)
+         || !_ApplyExplorerUIABudget(pathDeadlineTick, transactionTimeout))
+            return "unavailable"
+
+        loadingEl := itemsEl.FindFirstBy(k_explorerItemsViewLoadingCondition)
+        return IsObject(loadingEl) ? "loading" : "not_found"
+    } catch e {
+        return "unavailable"
+    } finally {
+        ; Restore the shared UIA limits after the dialog-specific check.
+        if IsObject(UIA) {
+            if (priorTransactionTimeout != "")
+                try
+                    UIA.TransactionTimeout := priorTransactionTimeout
+            if (priorConnectionTimeout != "")
+                try
+                    UIA.ConnectionTimeout := priorConnectionTimeout
+        }
+    }
+}
 
 ; Report Details mode and visible-content readiness independently so the timer
 ; can distinguish not-Details, Details-only, and Details-with-content states.
@@ -24412,6 +24643,7 @@ GetDialogBreadcrumbText(hwndDlg) {
 ; navigation poll interval; broader accessibility lookup remains available to
 ; callers of GetDialogBreadcrumbText().
 GetDialogBreadcrumbWindowText(hwndDlg, timeoutMs := 50) {
+    static addressClassPattern := "i)^(Breadcrumb Parent|Address Band Root|Address Band)$"
     static cache := {} ; hwndDlg -> last native ToolbarWindow32 hwnd
 
     if (!hwndDlg || !DllCall("user32\IsWindow", "Ptr", hwndDlg, "Int"))
@@ -24480,11 +24712,32 @@ GetDialogBreadcrumbWindowText(hwndDlg, timeoutMs := 50) {
         ; budget between them to keep this resolver within the shared deadline.
         perMessageTimeoutMs := Max(1, Floor(remainingMs / 2))
         toolbarText := GetWindowTextTimeout(toolbarHwnd, perMessageTimeoutMs)
-        if !Acc_LooksLikePath(toolbarText)
+        if (toolbarText = "")
             continue
 
+        folderIdentity := _NormalizeDialogFolderPath(toolbarText)
+        if (folderIdentity = "Desktop") {
+            ; A plain Desktop label identifies the shell location only on this dialog's address bar.
+            if (GetClassName(toolbarHwnd) != "ToolbarWindow32"
+             || !DllCall("user32\IsWindowVisible", "Ptr", toolbarHwnd, "Int")
+             || !DllCall("user32\IsChild", "Ptr", hwndDlg, "Ptr", toolbarHwnd, "Int"))
+                continue
+
+            addressHwnd := DllCall("user32\GetParent", "Ptr", toolbarHwnd, "Ptr")
+            while (addressHwnd && addressHwnd != hwndDlg
+                && !RegExMatch(GetClassName(addressHwnd), addressClassPattern))
+                addressHwnd := DllCall("user32\GetParent", "Ptr", addressHwnd, "Ptr")
+            if (!addressHwnd || addressHwnd == hwndDlg
+             || !DllCall("user32\IsChild", "Ptr", hwndDlg, "Ptr", addressHwnd, "Int"))
+                continue
+
+            folderIdentity := "Desktop"
+        } else if !Acc_LooksLikePath(toolbarText) {
+            continue
+        }
+
         cache[hwndDlg] := toolbarHwnd
-        return _NormalizeDialogFolderPath(toolbarText)
+        return folderIdentity
     }
 
     return ""
@@ -24832,97 +25085,11 @@ GetDialogFolderIdentityFromIdList(hwndDlg, timeoutMs := 25) {
     return _NormalizeExplorerFolderIdentity(folderIdentity)
 }
 
-_GetDialogAddressBarUIAPath(hwndDlg, deadlineTick) {
-    global UIA
-    static addressClassPattern := "i)^(Breadcrumb Parent|Address Band Root|Address Band)$"
-    static pathPattern := "i)^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+(?:\\|$))"
-    static UIA_LegacyValue := 30093, UIA_Value := 30045, UIA_Name := 30005
-
-    if (!IsObject(UIA) || A_TickCount >= deadlineTick)
-        return ""
-
-    ; Only toolbars inside a native address container can report the current folder.
-    ; Related controls such as the filename field, tree, and Up toolbar are excluded.
-    addressRoots := []
-    toolbars := []
-    try
-        WinGet, controlHwndList, ControlListHwnd, ahk_id %hwndDlg%
-    catch
-        return ""
-    Loop, Parse, controlHwndList, `n, `r
-    {
-        controlHwnd := A_LoopField + 0
-        controlClass := GetWindowClassName(controlHwnd)
-        if RegExMatch(controlClass, addressClassPattern)
-            addressRoots.Push(controlHwnd)
-        else if (controlClass == "ToolbarWindow32")
-            toolbars.Push(controlHwnd)
-    }
-    if (!addressRoots.Length() || !toolbars.Length())
-        return ""
-
-    uiaClient := UIA
-    priorTransactionTimeout := ""
-    priorConnectionTimeout := ""
-    try {
-        priorTransactionTimeout := uiaClient.TransactionTimeout
-        priorConnectionTimeout := uiaClient.ConnectionTimeout
-        for _, toolbarHwnd in toolbars {
-            if (!DllCall("user32\IsWindowVisible", "Ptr", toolbarHwnd, "Int")
-             || !DllCall("user32\IsChild", "Ptr", hwndDlg, "Ptr", toolbarHwnd, "Int"))
-                continue
-            isAddressToolbar := False
-            for _, addressHwnd in addressRoots {
-                if DllCall("user32\IsChild", "Ptr", addressHwnd, "Ptr", toolbarHwnd, "Int") {
-                    isAddressToolbar := True
-                    break
-                }
-            }
-            if !isAddressToolbar
-                continue
-
-            remainingMs := deadlineTick - A_TickCount
-            if (remainingMs <= 0)
-                return ""
-            uiaClient.TransactionTimeout := remainingMs
-            uiaClient.ConnectionTimeout := remainingMs
-            toolbarEl := ""
-            try toolbarEl := uiaClient.ElementFromHandle(toolbarHwnd, False)
-            if !IsObject(toolbarEl)
-                continue
-
-            for _, propertyId in [UIA_Name, UIA_LegacyValue, UIA_Value] {
-                remainingMs := deadlineTick - A_TickCount
-                if (remainingMs <= 0)
-                    return ""
-                uiaClient.TransactionTimeout := remainingMs
-                uiaClient.ConnectionTimeout := remainingMs
-                try folderPath := _NormalizeDialogFolderPath(toolbarEl.GetCurrentPropertyValue(propertyId))
-                catch
-                    continue
-                if (A_TickCount >= deadlineTick)
-                    return ""
-                ; Full drive or UNC paths only. Reject display breadcrumbs and invalid path characters.
-                if (RegExMatch(folderPath, pathPattern)
-                 && !RegExMatch(SubStr(folderPath, 3), "[<>:""/|?*\x00-\x1f]")
-                 && DllCall("user32\IsChild", "Ptr", hwndDlg, "Ptr", toolbarHwnd, "Int"))
-                    return folderPath
-            }
-        }
-    } catch {
-        return ""
-    } finally {
-        if (priorTransactionTimeout != "")
-            try uiaClient.TransactionTimeout := priorTransactionTimeout
-        if (priorConnectionTimeout != "")
-            try uiaClient.ConnectionTimeout := priorConnectionTimeout
-    }
-    return ""
-}
-
-; Resolve a #32770 file dialog's folder through native reads, then its address toolbar's UIA properties.
-_ResolveDialogFolderLocation(hwndDlg, preferredResolver := "", traceRequestId := "", ByRef resolutionDiagnostics := "", requestDeadlineTick := 0) {
-    ; Capture each source's result and timing only when a caller requests diagnostics.
+; Resolve a #32770 file dialog's folder through bounded native reads, trying
+; the last successful source first. Dialogs in another process use toolbar text.
+; Keep synchronous MSAA lookups out of the timer.
+_ResolveDialogFolderLocation(hwndDlg, preferredResolver := "", traceRequestId := "", ByRef resolutionDiagnostics := "") {
+    ; Capture each bounded native attempt only when a caller needs failure diagnostics.
     captureDiagnostics := IsObject(resolutionDiagnostics)
     if (captureDiagnostics) {
         resolutionDiagnostics := { dialogKind: ""
@@ -24932,9 +25099,7 @@ _ResolveDialogFolderLocation(hwndDlg, preferredResolver := "", traceRequestId :=
                                  , cdmGetFolderIdList: ""
                                  , cdmGetFolderIdListElapsedMs: 0
                                  , dialogToolbarText: ""
-                                 , dialogToolbarTextElapsedMs: 0
-                                 , dialogToolbarUIA: ""
-                                 , dialogToolbarUIAElapsedMs: 0 }
+                                 , dialogToolbarTextElapsedMs: 0 }
     }
 
     ; CDM_GETFOLDERPATH and CDM_GETFOLDERIDLIST occupy the application-defined
@@ -24958,7 +25123,6 @@ _ResolveDialogFolderLocation(hwndDlg, preferredResolver := "", traceRequestId :=
         if (resolverName != preferredResolver)
             resolverOrder.Push(resolverName)
     }
-    resolverOrder.Push("dialog_toolbar_uia")
 
     for _, resolverName in resolverOrder {
         resolverStartTick := A_TickCount
@@ -24966,14 +25130,8 @@ _ResolveDialogFolderLocation(hwndDlg, preferredResolver := "", traceRequestId :=
             dialogPath := GetDialogFolderPath(hwndDlg, 25)
         else if (resolverName = "dialog_idlist")
             dialogPath := GetDialogFolderIdentityFromIdList(hwndDlg, 25)
-        else if (resolverName = "dialog_toolbar_text")
+        else
             dialogPath := GetDialogBreadcrumbWindowText(hwndDlg, 50)
-        else {
-            uiaDeadlineTick := resolverStartTick + 75
-            if (requestDeadlineTick)
-                uiaDeadlineTick := Min(uiaDeadlineTick, requestDeadlineTick)
-            dialogPath := _GetDialogAddressBarUIAPath(hwndDlg, uiaDeadlineTick)
-        }
 
         resolverElapsedMs := A_TickCount - resolverStartTick
         if (captureDiagnostics) {
@@ -24984,13 +25142,9 @@ _ResolveDialogFolderLocation(hwndDlg, preferredResolver := "", traceRequestId :=
             else if (resolverName = "dialog_idlist") {
                 resolutionDiagnostics.cdmGetFolderIdList := dialogPath
                 resolutionDiagnostics.cdmGetFolderIdListElapsedMs := resolverElapsedMs
-            }
-            else if (resolverName = "dialog_toolbar_text") {
+            } else {
                 resolutionDiagnostics.dialogToolbarText := dialogPath
                 resolutionDiagnostics.dialogToolbarTextElapsedMs := resolverElapsedMs
-            } else {
-                resolutionDiagnostics.dialogToolbarUIA := dialogPath
-                resolutionDiagnostics.dialogToolbarUIAElapsedMs := resolverElapsedMs
             }
         }
 
@@ -27269,33 +27423,33 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::bc::because
 ::cb::because
 ::qt::Qt::
-::ato::to
-::bto::to
-::cto::to
-::dto::to
-::eto::to
-::fto::to
-::gto::to
-::hto::to
-::ito::to
-::jto::to
-::kto::to
-::lto::to
-::mto::to
+; ::ato::to  ; Disabled because the trigger contains an extra 'a'.
+; ::bto::to  ; Disabled because the trigger contains an extra 'b'.
+; ::cto::to  ; Disabled because the trigger contains an extra 'c'.
+; ::dto::to  ; Disabled because the trigger contains an extra 'd'.
+; ::eto::to  ; Disabled because the trigger contains an extra 'e'.
+; ::fto::to  ; Disabled because the trigger contains an extra 'f'.
+; ::gto::to  ; Disabled because the trigger contains an extra 'g'.
+; ::hto::to  ; Disabled because the trigger contains an extra 'h'.
+; ::ito::to  ; Disabled because the trigger contains an extra 'i'.
+; ::jto::to  ; Disabled because the trigger contains an extra 'j'.
+; ::kto::to  ; Disabled because the trigger contains an extra 'k'.
+; ::lto::to  ; Disabled because the trigger contains an extra 'l'.
+; ::mto::to  ; Disabled because the trigger contains an extra 'm'.
 ::oto::to
-::qto::to
-::rto::to
-::sto::to
+; ::qto::to  ; Disabled because the trigger contains an extra 'q'.
+; ::rto::to  ; Disabled because the trigger contains an extra 'r'.
+; ::sto::to  ; Disabled because the trigger contains an extra 's'.
 ::tto::to
-::uto::to
-::vto::to
-::wto::to
-::yto::to
-::zto::to
+; ::uto::to  ; Disabled because the trigger contains an extra 'u'.
+; ::vto::to  ; Disabled because the trigger contains an extra 'v'.
+; ::wto::to  ; Disabled because the trigger contains an extra 'w'.
+; ::yto::to  ; Disabled because the trigger contains an extra 'y'.
+; ::zto::to  ; Disabled because the trigger contains an extra 'z'.
 ::ou::you
 ::u::you
 ::em::me
-::db::dB
+; ::db::dB
 ; Specific whole-word corrections take priority over generic rules at the same ending event.
 ; ::uccessfully::successfully
 ; Specific line/lines misspellings; preserve valid lien/liens and alien/aliens.
@@ -27406,7 +27560,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::absorbsion::absorption
 ::absorbtion::absorption
 ::abundacies::abundances
-::abundancies::abundances
+; ::abundancies::abundances  ; Disabled because the trigger contains an extra 'i'.
 ::abundunt::abundant
 ::abutts::abuts
 ::acadamy::academy
@@ -27435,7 +27589,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::accussed::accused
 ::acedemic::academic
 ::achive::achieve
-::acide::acid
+; ::acide::acid  ; Disabled because the trigger contains an extra 'e'.
 ::acknowledgeing::acknowledging
 ::acomodate::accommodate
 ::acquiantence::acquaintance
@@ -27501,8 +27655,8 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::agressor::aggressor
 ::agrieved::aggrieved
 ::ahev::have
-::airbourne::airborne
-::aircrafts::aircraft
+; ::airbourne::airborne  ; Disabled because the trigger contains an extra 'u'.
+; ::aircrafts::aircraft  ; Disabled because the trigger contains an extra 's'.
 ::airporta::airports
 ::airrcraft::aircraft
 ::aisian::Asian
@@ -27535,36 +27689,36 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::alotted::allotted
 ::alsation::Alsatian
 ::alse::else
-::alsot::also
+; ::alsot::also  ; Disabled because the trigger contains an extra 't'.
 ::alterior::ulterior
 ::alternitives::alternatives
 ::altho::although
 ::althought::although
 ::alwats::always
-::alwayus::always
+; ::alwayus::always  ; Disabled because the trigger contains an extra 'u'.
 ::amalgomated::amalgamated
 ::amendmant::amendment
 ::amerliorate::ameliorate
 ::ammount::amount
 ::ammused::amused
-::amoung::among
-::amoungst::amongst
+; ::amoung::among  ; Disabled because the trigger contains an extra 'u'.
+; ::amoungst::amongst  ; Disabled because the trigger contains an extra 'u'.
 ::amplfieir::amplifier
-::ampliotude::amplitude
-::amploitude::amplitude
-::amploitudes::amplitudes
+; ::ampliotude::amplitude  ; Disabled because the trigger contains an extra 'o'.
+; ::amploitude::amplitude  ; Disabled because the trigger contains an extra 'o'.
+; ::amploitudes::amplitudes  ; Disabled because the trigger contains an extra 'o'.
 ::amplotude::amplitude
 ::amplotuide::amplitude
 ::amung::among
 ::an dgot::and got
 ::analagous::analogous
 ::analitic::analytic
-::analogeous::analogous
+; ::analogeous::analogous  ; Disabled because the trigger contains an extra 'e'.
 ::analyse::analyze
 ::anarchim::anarchism
-::anarchistm::anarchism
-::anbd::and
-::ancestory::ancestry
+; ::anarchistm::anarchism  ; Disabled because the trigger contains an extra 't'.
+; ::anbd::and  ; Disabled because the trigger contains an extra 'b'.
+; ::ancestory::ancestry  ; Disabled because the trigger contains an extra 'o'.
 ::ancilliary::ancillary
 ::Andone::and one
 ::Anroid::Android
@@ -27585,7 +27739,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::andteh::and the
 ::andthe::and the
 ::anihilation::annihilation
-::anmd::and
+; ::anmd::and  ; Disabled because the trigger contains an extra 'm'.
 ::annuled::annulled
 ::anomolies::anomalies
 ::anomolous::anomalous
@@ -27622,7 +27776,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::appeares::appears
 ::appenines::Apennines
 ::apperances::appearances
-::appluied::applied
+; ::appluied::applied  ; Disabled because the trigger contains an extra 'u'.
 ::applyed::applied
 ::appointiment::appointment
 ::appologies::apologies
@@ -27762,13 +27916,13 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::beleiving::believing
 ::beligum::belgium
 ::belligerant::belligerent
-::bellweather::bellwether
+; ::bellweather::bellwether  ; Disabled because the trigger contains an extra 'a'.
 ::bemusemnt::bemusement
 ::beneficary::beneficiary
 ::benificial::beneficial
 ::benifit::benefit
 ::benifits::benefits
-::bergamont::bergamot
+; ::bergamont::bergamot  ; Disabled because the trigger contains an extra 'n'.
 ::bernouilli::Bernoulli
 ::beseige::besiege
 ::beseiged::besieged
@@ -27780,7 +27934,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::binominal::binomial
 ::bizzare::bizarre
 ::blaim::blame
-::blaimed::blamed
+; ::blaimed::blamed  ; Disabled because the trigger contains an extra 'i'.
 ::blessure::blessing
 ::blitzkreig::Blitzkrieg
 ::bodydbuilder::bodybuilder
@@ -27806,12 +27960,12 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::brocolli::broccoli
 ::buddah::Buddha
 ::bufferring::buffering
-::buit::but
+; ::buit::but  ; Disabled because the trigger contains an extra 'i'.
 ::buoancy::buoyancy
 ::burried::buried
 ::bussiness::business
 ::butthe::but the
-::bve::be
+; ::bve::be  ; Disabled because the trigger contains an extra 'v'.
 ::bweteen::between
 ::byt he::by the
 ::cacuses::caucuses
@@ -27848,7 +28002,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::cardiodi::cardioid
 ::cardoid::cardioid
 ::carefull::careful
-::careing::caring
+; ::careing::caring  ; Disabled because the trigger contains an extra 'e'.
 ::caridoid::cardioid
 ::carismatic::charismatic
 ::carmalite::Carmelite
@@ -27867,7 +28021,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::cassowarry::cassowary
 ::casulaties::casualties
 ::casulaty::casualty
-::categiory::category
+; ::categiory::category  ; Disabled because the trigger contains an extra 'i'.
 ::catelog::catalog
 ::catholocism::catholicism
 ::catterpilar::caterpillar
@@ -27875,7 +28029,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::cattleship::battleship
 ::caucasion::Caucasian
 ::causalities::casualties
-::causeing::causing
+; ::causeing::causing  ; Disabled because the trigger contains an extra 'e'.
 ::ceasar::Caesar
 ::celcius::Celsius
 ::cellpading::cellpadding
@@ -27895,7 +28049,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::challanged::challenged
 ::challanges::challenges
 ::changable::changeable
-::changeing::changing
+; ::changeing::changing  ; Disabled because the trigger contains an extra 'e'.
 ::charachter::character
 ::charachters::characters
 ::charactersistic::characteristic
@@ -27920,11 +28074,11 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::ciriculum::curriculum
 ::cirtus::citrus
 ::civillian::civilian
-::claimes::claims
+; ::claimes::claims  ; Disabled because the trigger contains an extra 'e'.
 ::cleareance::clearance
 ::cliant::client
 ::clippin::clipping
-::closeing::closing
+; ::closeing::closing  ; Disabled because the trigger contains an extra 'e'.
 ::co-incided::coincided
 ::cognizent::cognizant
 ::coincedentally::coincidentally
@@ -27945,13 +28099,13 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::combintation::combination
 ::combusion::combustion
 ::comdemnation::condemnation
-::comeing::coming
+; ::comeing::coming  ; Disabled because the trigger contains an extra 'e'.
 ::comemmorate::commemorate
 ::comemmorates::commemorates
 ::comemoretion::commemoration
 ::comited::committed
 ::comiting::committing
-::commandoes::commandos
+; ::commandoes::commandos  ; Disabled because the trigger contains an extra 'e'.
 ::commedic::comedic
 ::commemerative::commemorative
 ::commemmorate::commemorate
@@ -27967,11 +28121,11 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::committy::committee
 ::commiunicating::communicating
 ::commmemorated::commemorated
-::commongly::commonly
+; ::commongly::commonly  ; Disabled because the trigger contains an extra 'g'.
 ::commuinications::communications
 ::communiucating::communicating
-::comntain::contain
-::comntains::contains
+; ::comntain::contain  ; Disabled because the trigger contains an extra 'm'.
+; ::comntains::contains  ; Disabled because the trigger contains an extra 'm'.
 ::compability::compatibility
 ::compair::compare
 ::comparision::comparison
@@ -27989,7 +28143,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::competiveness::competitiveness
 ::comphrehensive::comprehensive
 ::compitent::competent
-::compleated::completed
+; ::compleated::completed  ; Disabled because the trigger contains an extra 'a'.
 ::compleatly::completely
 ::compleatness::completeness
 ::completedthe::completed the
@@ -28059,22 +28213,22 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::conspiriator::conspirator
 ::conspiricy::conspiracy
 ::constarnation::consternation
-::constinually::continually
+; ::constinually::continually  ; Disabled because the trigger contains an extra 's'.
 ::constituant::constituent
 ::constituants::constituents
 ::consttruction::construction
 ::consultent::consultant
 ::consumate::consummate
 ::consumated::consummated
-::consumber::consumer
+; ::consumber::consumer  ; Disabled because the trigger contains an extra 'b'.
 ::contaiminate::contaminate
-::containes::contains
+; ::containes::contains  ; Disabled because the trigger contains an extra 'e'.
 ::contamporaries::contemporaries
 ::contamporary::contemporary
 ::contemporaneus::contemporaneous
 ::contempory::contemporary
 ::contendor::contender
-::continueing::continuing
+; ::continueing::continuing  ; Disabled because the trigger contains an extra 'e'.
 ::contravercial::controversial
 ::contraversy::controversy
 ::contributer::contributor
@@ -28120,18 +28274,18 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::cotten::cotton
 ::ocudl::could
 ::couldthe::could the
-::countains::contains
+; ::countains::contains  ; Disabled because the trigger contains an extra 'u'.
 ::counterfiet::counterfeit
 ::coururier::courier
 ::cpacitor::capacitor
 ::creaeted::created
 ::creedence::credence
 ::critereon::criterion
-::criterias::criteria
+; ::criterias::criteria  ; Disabled because the trigger contains an extra 's'.
 ::criticing::criticising
 ::criticists::critics
 ::critised::criticised
-::crockodiles::crocodiles
+; ::crockodiles::crocodiles  ; Disabled because the trigger contains an extra 'k'.
 ::crucifiction::crucifixion
 ::crystalisation::crystallisation
 ::culiminating::culminating
@@ -28139,7 +28293,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::curcuit::circuit
 ::curiousity::curiosity
 ::curriculem::curriculum
-::cxan::can
+; ::cxan::can  ; Disabled because the trigger contains an extra 'x'.
 ::cxan::cyan
 ::cyclinder::cylinder
 ::dakiri::daiquiri
@@ -28147,7 +28301,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::damenor::demeanor
 ::damenor::demeanour
 ::damenour::demeanour
-::danceing::dancing
+; ::danceing::dancing  ; Disabled because the trigger contains an extra 'e'.
 ::dardenelles::Dardanelles
 ::debateable::debatable
 ::decaffinated::decaffeinated
@@ -28219,13 +28373,13 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::desireable::desirable
 ::desision::decision
 ::desisions::decisions
-::desktiop::desktop
+; ::desktiop::desktop  ; Disabled because the trigger contains an extra 'i'.
 ::desorder::disorder
 ::desoriented::disoriented
 ::desparate::desperate
 ::desparately::desperately
 ::despatched::dispatched
-::despict::depict
+; ::despict::depict  ; Disabled because the trigger contains an extra 's'.
 ::despiration::desperation
 ::dessicated::desiccated
 ::dessigned::designed
@@ -28282,20 +28436,20 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::diosese::diocese
 ::diphtong::diphthong
 ::diphtongs::diphthongs
-::diplomancy::diplomacy
+; ::diplomancy::diplomacy  ; Disabled because the trigger contains an extra 'n'.
 ::diptheria::diphtheria
 ::dipthong::diphthong
 ::dipthongs::diphthongs
 ::directer::director
 ::directers::directors
-::directiosn::direction
+; ::directiosn::direction  ; Disabled because the trigger contains an extra 's'.
 ::dirived::derived
 ::disagreeed::disagreed
 ::disapear::disappear
 ::disapeared::disappeared
 ::disappearred::disappeared
 ::disaproval::disapproval
-::disasterous::disastrous
+; ::disasterous::disastrous  ; Disabled because the trigger contains an extra 'e'.
 ::disatisfaction::dissatisfaction
 ::disatisfied::dissatisfied
 ::disatrous::disastrous
@@ -28339,7 +28493,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::distingish::distinguish
 ::distingishes::distinguishes
 ::distingishing::distinguishing
-::distingquished::distinguished
+; ::distingquished::distinguished  ; Disabled because the trigger contains an extra 'q'.
 ::distribusion::distribution
 ::distrubution::distribution
 ::distruction::destruction
@@ -28429,7 +28583,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::engeneering::engineering
 ::engieneer::engineer
 ::engieneers::engineers
-::enought::enough
+; ::enought::enough  ; Disabled because the trigger contains an extra 't'.
 ::enourmous::enormous
 ::enourmously::enormously
 ::ensconsed::ensconced
@@ -28461,7 +28615,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::ethnocentricm::ethnocentrism
 ::europian::European
 ::europians::Europeans
-::evenhtually::eventually
+; ::evenhtually::eventually  ; Disabled because the trigger contains an extra 'h'.
 ::eventially::eventually
 ::everytime::every time
 ::evidentally::evidently
@@ -28476,7 +28630,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::excells::excels
 ::excercise::exercise
 ::exchanching::exchanging
-::excisted::existed
+; ::excisted::existed  ; Disabled because the trigger contains an extra 'c'.
 ::exculsivly::exclusively
 ::execising::exercising
 ::exeedingly::exceedingly
@@ -28488,7 +28642,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::exerpts::excerpts
 ::exersize::exercise
 ::exerternal::external
-::exhalted::exalted
+; ::exhalted::exalted  ; Disabled because the trigger contains an extra 'h'.
 ::exinct::extinct
 ::exisiting::existing
 ::existance::existence
@@ -28514,7 +28668,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::extentions::extensions
 ::extered::exerted
 ::extermist::extremist
-::extradiction::extradition
+; ::extradiction::extradition  ; Disabled because the trigger contains an extra 'c'.
 ::extravagent::extravagant
 ::extrememly::extremely
 ::extremeophile::extremophile
@@ -28525,23 +28679,23 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::facist::fascist
 ::familliar::familiar
 ::fammiliar::familiar
-::famoust::famous
+; ::famoust::famous  ; Disabled because the trigger contains an extra 't'.
 ::fanatism::fanaticism
 ::farenheit::Fahrenheit
 ::fascitious::facetious
 ::fascitis::fasciitis
 ::faught::fought
-::favoutrable::favourable
+; ::favoutrable::favourable  ; Disabled because the trigger contains an extra 't'.
 ::feasable::feasible
 ::feromone::pheromone
 ::fertily::fertility
 ::fi::If
-::fianite::finite
+; ::fianite::finite  ; Disabled because the trigger contains an extra 'a'.
 ::ficed::fixed
 ::ficticious::fictitious
 ::fictious::fictitious
 ::fiercly::fiercely
-::fightings::fighting
+; ::fightings::fighting  ; Disabled because the trigger contains an extra 's'.
 ::filiament::filament
 ::fimilies::families
 ::firc::furc
@@ -28579,20 +28733,20 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::fortelling::foretelling
 ::forthe::for the
 ::forunner::forerunner
-::foundaries::foundries
-::foundary::foundry
+; ::foundaries::foundries  ; Disabled because the trigger contains an extra 'a'.
+; ::foundary::foundry  ; Disabled because the trigger contains an extra 'a'.
 ::foundland::Newfoundland
-::fourties::forties
-::fourty::forty
+; ::fourties::forties  ; Disabled because the trigger contains an extra 'u'.
+; ::fourty::forty  ; Disabled because the trigger contains an extra 'u'.
 ::fransiscan::Franciscan
 ::fransiscans::Franciscans
-::frequentily::frequently
-::frome::from
+; ::frequentily::frequently  ; Disabled because the trigger contains an extra 'i'.
+; ::frome::from  ; Disabled because the trigger contains an extra 'e'.
 ::fromt he::from the
 ::fromthe::from the
 ; Complete-word corrections avoid clearing recognition midway through fucniton.
 ::fucn::func
-::fucniton::function
+; ::fucniton::function
 ::fucntor::functor
 ::fucntor's::functor's
 ::fucntorial::functorial
@@ -28702,7 +28856,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::heirarchies::hierarchies
 ::heirarchy::heirarchy
 ::heiroglyphics::hieroglyphics
-::helment::helmet
+; ::helment::helmet  ; Disabled because the trigger contains an extra 'n'.
 ::helpfull::helpful
 ::helpped::helped
 ::hemmorhage::hemorrhage
@@ -28711,12 +28865,12 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::heroe::hero
 ::heros::heroes
 ::hersuit::hirsute
-::hertzs::hertz
+; ::hertzs::hertz  ; Disabled because the trigger contains an extra 's'.
 ::hesaid::he said
 ::hesistant::hesitant
 ::heterogenous::heterogeneous
 ::hewas::he was
-::hge::he
+; ::hge::he  ; Disabled because the trigger contains an extra 'g'.
 ::hier::heir
 ::hieroglph::hieroglyph
 ::hieroglphs::hieroglyphs
@@ -28734,7 +28888,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::homogeneized::homogenized
 ::honory::honorary
 ::honourarium::honorarium
-::honourific::honorific
+; ::honourific::honorific  ; Disabled because the trigger contains an extra 'u'.
 ::hosited::hoisted
 ::hospitible::hospitable
 ::hounour::honour
@@ -28812,7 +28966,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::incarcirated::incarcerated
 ::incidentially::incidentally
 ::incidently::incidentally
-::inclreased::increased
+; ::inclreased::increased  ; Disabled because the trigger contains an extra 'l'.
 ::incompetance::incompetence
 ::incompetant::incompetent
 ::incomptable::incompatible
@@ -28821,7 +28975,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::incorperation::incorporation
 ::incorruptable::incorruptible
 ::incramentally::incrementally
-::increadible::incredible
+; ::increadible::incredible  ; Disabled because the trigger contains an extra 'a'.
 ::incredable::incredible
 ::inctroduce::introduce
 ::inctroduced::introduced
@@ -28919,7 +29073,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::irreplacable::irreplaceable
 ::irresistable::irresistible
 ::irresistably::irresistibly
-::issueing::issuing
+; ::issueing::issuing  ; Disabled because the trigger contains an extra 'e'.
 ::isthe::is the
 ::it snot::it's not
 ::it' snot::it's not
@@ -28931,6 +29085,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::it's color::its color
 ::it's config::its config
 ::it's configuration::its configuration
+::it's contents::its contents
 ::it's data::its data
 ::it's design::its design
 ::it's effect::its effect
@@ -29094,10 +29249,10 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::larrry::larry
 ::lasoo::lasso
 ::lastest::latest
-::lastr::last
+; ::lastr::last  ; Disabled because the trigger contains an extra 'r'.
 ::lastyear::last year
 ::lattitude::latitude
-::launchs::launch
+; ::launchs::launch  ; Disabled because the trigger contains an extra 's'.
 ::lavae::larvae
 ::layed::laid
 ::lazer::laser
@@ -29107,7 +29262,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::lefted::left
 ::legitamate::legitimate
 ::legitamite::legitimate
-::leibnitz::leibniz
+; ::leibnitz::leibniz  ; Disabled because the trigger contains an extra 't'.
 ::lets'::let's
 ::let's him::lets him
 ::let's it::lets it
@@ -29128,7 +29283,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::lieing::lying
 ::lieutenent::lieutenant
 ::lieved::lived
-::lightening::lightning
+; ::lightening::lightning  ; Disabled because the trigger contains an extra 'e'.
 ::lightyear::light year
 ::lightyears::light years
 ::likelyhood::likelihood
@@ -29140,11 +29295,11 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::litature::literature
 ::litterally::literally
 ::litttle::little
-::liuke::like
+; ::liuke::like  ; Disabled because the trigger contains an extra 'u'.
 ::lonelyness::loneliness
 ::longitudonal::longitudinal
 ::loosing::losing
-::lotharingen::lothringen
+; ::lotharingen::lothringen  ; Disabled because the trigger contains an extra 'a'.
 ::lukid::likud
 ::lveo::love
 ::lybia::Libya
@@ -29160,7 +29315,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::maintinaing::maintaining
 ::maintioned::mentioned
 ::majoroty::majority
-::makeing::making
+; ::makeing::making  ; Disabled because the trigger contains an extra 'e'.
 ::malcom::Malcolm
 ::maltesian::Maltese
 ::mamal::mammal
@@ -29168,15 +29323,15 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::managable::manageable
 ::manifestion::manifestation
 ::manisfestations::manifestations
-::manoeuverability::maneuverability
+; ::manoeuverability::maneuverability  ; Disabled because the trigger contains an extra 'o'.
 ::manufacturedd::manufactured
 ::manuver::maneuver
 ::marjority::majority
-::markes::marks
+; ::markes::marks  ; Disabled because the trigger contains an extra 'e'.
 ::marketting::marketing
 ::marmelade::marmalade
 ::marrtyred::martyred
-::marryied::married
+; ::marryied::married  ; Disabled because the trigger contains an extra 'y'.
 ::massachussets::Massachusetts
 ::massachussetts::Massachusetts
 ::massmedia::mass media
@@ -29227,7 +29382,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::millitary::military
 ::minerial::mineral
 ::miniscule::minuscule
-::ministery::ministry
+; ::ministery::ministry  ; Disabled because the trigger contains an extra 'e'.
 ::minumum::minimum
 ::mirrorred::mirrored
 ::miscellanious::miscellaneous
@@ -29246,13 +29401,13 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::mistery::mystery
 ::misteryous::mysterious
 ::mkea::make
-::moderm::modem
+; ::moderm::modem  ; Disabled because the trigger contains an extra 'r'.
 ::mohammedans::muslims
 ::moil::mohel
 ::momento::memento
 ::monestaries::monasteries
 ::monestary::monastery
-::monickers::monikers
+; ::monickers::monikers  ; Disabled because the trigger contains an extra 'c'.
 ::monkies::monkeys
 ::monolite::monolithic
 ::monserrat::Montserrat
@@ -29266,7 +29421,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::morroco::morocco
 ::motiviated::motivated
 ::mottos::mottoes
-::mounth::month
+; ::mounth::month  ; Disabled because the trigger contains an extra 'u'.
 ::mucuous::mucous
 ::mudering::murdering
 ::muhammadan::muslim
@@ -29283,7 +29438,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::mysogynist::misogynist
 ::mysogyny::misogyny
 ::mythraic::Mithraic
-::myu::my
+; ::myu::my  ; Disabled because the trigger contains an extra 'u'.
 ::naieve::naive
 ::napoleonian::Napoleonic
 ::naturely::naturally
@@ -29305,7 +29460,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::nestin::nesting
 ::newyorker::New Yorker
 ::nightime::nighttime
-::nineth::ninth
+; ::nineth::ninth  ; Disabled because the trigger contains an extra 'e'.
 ::ninteenth::nineteenth
 ::ninties::nineties ; fixed from "1990s": could refer to temperatures too.
 ::ninty::ninety
@@ -29315,23 +29470,23 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::nontheless::nonetheless
 ::noone::no one
 ::northereastern::northeastern
-::notabley::notably
+; ::notabley::notably  ; Disabled because the trigger contains an extra 'e'.
 ::noteable::notable
-::noteably::notably
+; ::noteably::notably  ; Disabled because the trigger contains an extra 'e'.
 ::noteriety::notoriety
 ::noticable::noticeable
 ::noticably::noticeably
-::noticeing::noticing
+; ::noticeing::noticing  ; Disabled because the trigger contains an extra 'e'.
 ::notive::notice
 ::notwhithstanding::notwithstanding
 ::noveau::nouveau
 ::nowdays::nowadays
-::nowe::now
+; ::nowe::now  ; Disabled because the trigger contains an extra 'e'.
 ::nucular::nuclear
 ::nuculear::nuclear
 ::nuisanse::nuisance
 ::nullabour::Nullarbor
-::numberous::numerous
+; ::numberous::numerous  ; Disabled because the trigger contains an extra 'b'.
 ::nuptual::nuptial
 ::nuremburg::Nuremberg
 ::nusance::nuisance
@@ -29344,7 +29499,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::obsolecence::obsolescence
 ::obssessed::obsessed
 ::obstacal::obstacle
-::obstancles::obstacles
+; ::obstancles::obstacles  ; Disabled because the trigger contains an extra 'n'.
 ::obstruced::obstructed
 ::ocassion::occasion
 ::ocassional::occasional
@@ -29443,7 +29598,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::oxident::oxidant
 ::oxigen::oxygen
 ::oximoron::oxymoron
-::paide::paid
+; ::paide::paid  ; Disabled because the trigger contains an extra 'e'.
 ::paitience::patience
 ::paleolitic::paleolithic
 ::palistian::Palestinian
@@ -29498,7 +29653,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::performence::performance
 ::performes::performs
 ::perheaps::perhaps
-::peripathetic::peripatetic
+; ::peripathetic::peripatetic  ; Disabled because the trigger contains an extra 'h'.
 ::perjery::perjury
 ::perjorative::pejorative
 ::permanant::permanent
@@ -29522,7 +29677,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::persuits::pursuits
 ::pertubation::perturbation
 ::pertubations::perturbations
-::pessiary::pessary
+; ::pessiary::pessary  ; Disabled because the trigger contains an extra 'i'.
 ::petetion::petition
 ::pharoah::Pharaoh
 ::phenomenom::phenomenon
@@ -29568,10 +29723,10 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::pomegranite::pomegranate
 ::popoulation::population
 ::popularaty::popularity
-::populare::popular
+; ::populare::popular  ; Disabled because the trigger contains an extra 'e'.
 ::portayed::portrayed
 ::portraing::portraying
-::portuguease::portuguese
+; ::portuguease::portuguese  ; Disabled because the trigger contains an extra 'a'.
 ::posessed::possessed
 ::posesses::possesses
 ::posessing::possessing
@@ -29587,7 +29742,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::postdam::Potsdam
 ::posthomous::posthumous
 ::postition::position
-::potatoe::potato
+; ::potatoe::potato  ; Disabled because the trigger contains an extra 'e'.
 ::potrayed::portrayed
 ::poverful::powerful
 ::powerfull::powerful
@@ -29644,8 +29799,8 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::priveliges::privileges
 ::privelleges::privileges
 ::privilage::privilege
-::priviledge::privilege
-::priviledges::privileges
+; ::priviledge::privilege  ; Disabled because the trigger contains an extra 'd'.
+; ::priviledges::privileges  ; Disabled because the trigger contains an extra 'd'.
 ::privledge::privilege
 ::privledges::privileges
 ::probabilaty::probability
@@ -29675,7 +29830,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::promotted::promoted
 ::pronomial::pronominal
 ::pronouced::pronounced
-::pronounched::pronounced
+; ::pronounched::pronounced  ; Disabled because the trigger contains an extra 'h'.
 ::pronounciation::pronunciation
 ::proove::prove
 ::prooved::proved
@@ -29707,13 +29862,13 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::psyhic::psychic
 ::ptogress::progress
 ::publically::publicly
-::publicaly::publicly
+; ::publicaly::publicly  ; Disabled because the trigger contains an extra 'a'.
 ::pucini::Puccini
 ::puertorrican::Puerto Rican
 ::puertorricans::Puerto Ricans
 ::pumkin::pumpkin
 ::puritannical::puritanical
-::purposedly::purposely
+; ::purposedly::purposely  ; Disabled because the trigger contains an extra 'd'.
 ::purpotedly::purportedly
 ::pursuade::persuade
 ::pursuaded::persuaded
@@ -29772,16 +29927,16 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::reffered::referred
 ::refference::reference
 ::refrers::refers
-::refridgeration::refrigeration
-::refridgerator::refrigerator
+; ::refridgeration::refrigeration  ; Disabled because the trigger contains an extra 'd'.
+; ::refridgerator::refrigerator  ; Disabled because the trigger contains an extra 'd'.
 ::refusla::refusal
 ::regardes::regards
-::regularily::regularly
+; ::regularily::regularly  ; Disabled because the trigger contains an extra 'i'.
 ::rehersal::rehearsal
 ::reicarnation::reincarnation
 ::reigining::reigning
-::reknown::renown
-::reknowned::renowned
+; ::reknown::renown  ; Disabled because the trigger contains an extra 'k'.
+; ::reknowned::renowned  ; Disabled because the trigger contains an extra 'k'.
 ::relatiopnship::relationship
 ::relected::reelected
 ::releive::relieve
@@ -29848,7 +30003,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::restaraunteur::restaurateur
 ::restaraunteurs::restaurateurs
 ::restaraunts::restaurants
-::restauranteurs::restaurateurs
+; ::restauranteurs::restaurateurs  ; Disabled because the trigger contains an extra 'n'.
 ::restauration::restoration
 ::restauraunt::restaurant
 ::resteraunt::restaurant
@@ -29863,8 +30018,8 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::reversable::reversible
 ::rewitten::rewritten
 ::rhymme::rhyme
-::rhythem::rhythm
-::rhythim::rhythm
+; ::rhythem::rhythm  ; Disabled because the trigger contains an extra 'e'.
+; ::rhythim::rhythm  ; Disabled because the trigger contains an extra 'i'.
 ::rigeur::rigueur
 ::rigourous::rigorous
 ::rininging::ringing
@@ -29912,7 +30067,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::scaricity::scarcity
 ::scavanged::scavenged
 ::schedual::schedule
-::scholarstic::scholastic
+; ::scholarstic::scholastic  ; Disabled because the trigger contains an extra 'r'.
 ::screenwrighter::screenwriter
 ::scrutinity::scrutiny
 ::scuptures::sculptures
@@ -29938,7 +30093,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::severly::severely
 ::shaddow::shadow
 ::shesaid::she said
-::shineing::shining
+; ::shineing::shining  ; Disabled because the trigger contains an extra 'e'.
 ::shopkeeepers::shopkeepers
 ::shortwhile::short while
 ::shoudlnt::shouldn't
@@ -29961,14 +30116,14 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::signifigantly::significantly
 ::signitories::signatories
 ::signitory::signatory
-::silicone chip::silicon chip
+; ::silicone chip::silicon chip  ; Disabled because the trigger contains an extra 'e'.
 ::simalar::similar
 ::similarily::similarly
 ::similiar::similar
 ::similiarity::similarity
 ::similiarly::similarly
 ::simmilar::similar
-::simpley::simply
+; ::simpley::simply  ; Disabled because the trigger contains an extra 'e'.
 ::simplier::simpler
 ::sincerley::sincerely
 ::sincerly::sincerely
@@ -29977,23 +30132,23 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::sionists::Zionists
 ::sixtin::Sistine
 ::skagerak::Skagerrak
-::skateing::skating
+; ::skateing::skating  ; Disabled because the trigger contains an extra 'e'.
 ::slaugterhouses::slaughterhouses
-::smoothe::smooth
-::smoothes::smooths
+; ::smoothe::smooth  ; Disabled because the trigger contains an extra 'e'.
+; ::smoothes::smooths  ; Disabled because the trigger contains an extra 'e'.
 ::sneeks::sneaks
 ::snese::sneeze
 ::socalism::socialism
 ::soilders::soldiers
 ::solatary::solitary
 ::soliliquy::soliloquy
-::soluable::soluble
+; ::soluable::soluble  ; Disabled because the trigger contains an extra 'a'.
 ::sophicated::sophisticated
 ::sophmore::sophomore
 ::sorceror::sorcerer
 ::sorrounding::surrounding
 ::sot hat::so that
-::sourth::south
+; ::sourth::south  ; Disabled because the trigger contains an extra 'r'.
 ::sourthern::southern
 ::souvenier::souvenir
 ::souveniers::souvenirs
@@ -30009,7 +30164,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::spectaulars::spectaculars
 ::spendour::splendour
 ::spermatozoan::spermatozoon
-::spoace::space
+; ::spoace::space  ; Disabled because the trigger contains an extra 'o'.
 ::sponser::sponsor
 ::sponsered::sponsored
 ::sponzored::sponsored
@@ -30027,7 +30182,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::stingent::stringent
 ::stiring::stirring
 ::stirrs::stirs
-::stopry::story
+; ::stopry::story  ; Disabled because the trigger contains an extra 'p'.
 ::stornegst::strongest
 ::stradegies::strategies
 ::stradegy::strategy
@@ -30039,7 +30194,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::stubborness::stubbornness
 ::studdy::study
 ::stuggling::struggling
-::subjudgation::subjugation
+; ::subjudgation::subjugation  ; Disabled because the trigger contains an extra 'd'.
 ::submachne::submachine
 ::subpecies::subspecies
 ::subsiduary::subsidiary
@@ -30103,7 +30258,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::suspention::suspension
 ::swaer::swear
 ::swaers::swears
-::swepth::swept
+; ::swepth::swept  ; Disabled because the trigger contains an extra 'h'.
 ::symetrical::symmetrical
 ::symetrically::symmetrically
 ::symetry::symmetry
@@ -30123,7 +30278,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::tarrif::tariff
 ::tarrifs::tariffs
 ::tath::that
-::tattooes::tattoos
+; ::tattooes::tattoos  ; Disabled because the trigger contains an extra 'e'.
 ::taxanomic::taxonomic
 ::taxanomy::taxonomy
 ::teached::taught
@@ -30149,8 +30304,8 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::terrestial::terrestrial
 ::territorist::terrorist
 ::testiclular::testicular
-::tghe::the
-::tghis::this
+; ::tghe::the  ; Disabled because the trigger contains an extra 'g'.
+; ::tghis::this  ; Disabled because the trigger contains an extra 'g'.
 ::tshi::this
 ::thsi::this
 ::th::the
@@ -30174,24 +30329,24 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::thetwo::the two
 ::they're are::there are
 ::they're is::there is
-::thgat::that
-::thge::the
+; ::thgat::that  ; Disabled because the trigger contains an extra 'g'.
+; ::thge::the  ; Disabled because the trigger contains an extra 'g'.
 ::thigsn::things
 ::thisyear::this year
-::thiunk::think
+; ::thiunk::think  ; Disabled because the trigger contains an extra 'u'.
 ::thoguth::thought
 ::threee::three
 ::threshhold::threshold
 ::throrough::thorough
 ::thw::the
-::thyat::that
+; ::thyat::that  ; Disabled because the trigger contains an extra 'y'.
 ::ti"s::it's ; "
 ::tiget::tiger
 ::tihkn::think
-::timne::time
-::tiogether::together
+; ::timne::time  ; Disabled because the trigger contains an extra 'n'.
+; ::tiogether::together  ; Disabled because the trigger contains an extra 'i'.
 ::tje::the
-::tjhe::the
+; ::tjhe::the  ; Disabled because the trigger contains an extra 'j'.
 ::tjpanishad::upanishad
 ::tobbaco::tobacco
 ::toghether::together
@@ -30231,14 +30386,14 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::triology::trilogy
 ::troling::trolling
 ::troup::troupe
-::truely::truly
-::truley::truly
+; ::truely::truly  ; Disabled because the trigger contains an extra 'e'.
+; ::truley::truly  ; Disabled because the trigger contains an extra 'e'.
 ::trustworthyness::trustworthiness
 ::tryed::tried
 ::tthe::the
-::twpo::two
-::tyhat::that
-::tyhe::the
+; ::twpo::two  ; Disabled because the trigger contains an extra 'p'.
+; ::tyhat::that  ; Disabled because the trigger contains an extra 'y'.
+; ::tyhe::the  ; Disabled because the trigger contains an extra 'y'.
 ::tyhe::they
 ::tyranical::tyrannical
 ::tyranies::tyrannies
@@ -30247,7 +30402,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::tyrrany::tyranny
 ::ubiquitious::ubiquitous
 ::ucould::could
-::uise::use
+; ::uise::use  ; Disabled because the trigger contains an extra 'i'.
 ::ukelele::ukulele
 ::ukranian::Ukrainian
 ::ultimely::ultimately
@@ -30283,7 +30438,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::unitedstates::United States
 ::unitesstates::United States
 ::unmanouverable::unmanoeuvrable
-::unmistakeably::unmistakably
+; ::unmistakeably::unmistakably  ; Disabled because the trigger contains an extra 'e'.
 ::unneccesarily::unnecessarily
 ::unneccesary::unnecessary
 ::unnecesarily::unnecessarily
@@ -30319,14 +30474,14 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::upgradded::upgraded
 ::useage::usage
 ::usefull::useful
-::useing::using
+; ::useing::using  ; Disabled because the trigger contains an extra 'e'.
 ::usiing::using
 ::ususally::usually
 ::ut::but
 ::vaccum::vacuum
 ::vaccume::vacuum
 ::vacinity::vicinity
-::vaguaries::vagaries
+; ::vaguaries::vagaries  ; Disabled because the trigger contains an extra 'u'.
 ::vaialable::available
 ::vailidty::validity
 ::valetta::valletta
@@ -30338,7 +30493,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::vegatarian::vegetarian
 ::vegitable::vegetable
 ::vegitables::vegetables
-::vehicule::vehicle
+; ::vehicule::vehicle  ; Disabled because the trigger contains an extra 'u'.
 ::vell::well
 ::venemous::venomous
 ::vengance::vengeance
@@ -30353,11 +30508,11 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::villification::vilification
 ::villify::vilify
 ::vincinity::vicinity
-::violentce::violence
+; ::violentce::violence  ; Disabled because the trigger contains an extra 't'.
 ::visable::visible
 ::visably::visibly
 ::vitories::victories
-::volcanoe::volcano
+; ::volcanoe::volcano  ; Disabled because the trigger contains an extra 'e'.
 ::volkswagon::Volkswagen
 ::volontary::voluntary
 ::volonteer::volunteer
@@ -30378,15 +30533,15 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::wass::was
 ::wayword::wayward
 ::weaponary::weaponry
-::weas::was
+; ::weas::was  ; Disabled because the trigger contains an extra 'e'.
 ::wendsay::Wednesday
 ::wensday::Wednesday
 ::wereabouts::whereabouts
 ::werre::were
 ::wether::weather
 ::weve::we've
-::whant::want
-::whants::wants
+; ::whant::want  ; Disabled because the trigger contains an extra 'h'.
+; ::whants::wants  ; Disabled because the trigger contains an extra 'h'.
 ::whent he::when the
 ::wherease::whereas
 ::whereever::wherever
@@ -30398,24 +30553,24 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::wiegh::weigh
 ::wiew::view
 ::willbe::will be
-::wille::will
+; ::wille::will  ; Disabled because the trigger contains an extra 'e'.
 ::willingless::willingness
 ::windoes::windows
-::wintery::wintry
+; ::wintery::wintry  ; Disabled because the trigger contains an extra 'e'.
 ::witha::with a
-::withe::with
+; ::withe::with  ; Disabled because the trigger contains an extra 'e'.
 ::witheld::withheld
-::withing::within
+; ::withing::within  ; Disabled because the trigger contains an extra 'g'.
 ::withold::withhold
 ::witht he::with the
 ::witht::with
 ::withthe::with the
 ::witn::with
-::wiull::will
+; ::wiull::will  ; Disabled because the trigger contains an extra 'u'.
 ::wonderfull::wonderful
 ::workststion::workstation
 ::worls::world
-::worstened::worsened
+; ::worstened::worsened  ; Disabled because the trigger contains an extra 't'.
 ::would of::would have
 ::wouldbe::would be
 ::wresters::wrestlers
@@ -30430,10 +30585,10 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::yatch::yacht
 ::yeilding::yielding
 ::yersa::years
-::yoiu::you
+; ::yoiu::you  ; Disabled because the trigger contains an extra 'i'.
 ::youare::you are
 ::youseff::yousef
-::ytou::you
+; ::ytou::you  ; Disabled because the trigger contains an extra 't'.
 ::zeebra::zebra
 :C:Nto::Not
 :C:nto::not
@@ -30564,7 +30719,6 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::youve::you've
 ::repetative::repetitive
 ::repetetive::repetitive
-::repetitive::repetitive
 ::repetatitive::repetitive
 ::god::God
 ::ram::RAM
@@ -30632,7 +30786,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::bets::best
 ::fpgas::FPGAs
 ::webex::WebEx
-::soluations::solutions
+; ::soluations::solutions  ; Disabled because the trigger contains an extra 'a'.
 ::appreacited::appreciated
 ::Unfortuatnely::Unfortunately
 ::pelsae::please
@@ -30728,6 +30882,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::disparite::disparate
 ::formated::formatted
 ::aleviate::alleviate
+::hvea::have
 ;------------------------------------------------------------------------------
 ; Generated whole-word corrections
 ;------------------------------------------------------------------------------
