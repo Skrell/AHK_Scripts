@@ -730,6 +730,8 @@ Global explorerNavigationStates                              := {}
 ; Buffered Explorer CtrlAdd trace text. Terminal outcomes flush this buffer so
 ; ordinary timer probes do not add a disk write to every readiness check.
 Global explorerCtrlAddTraceBuffer                            := ""
+; Active Explorer loading lookup whose trace can account for overlapping callbacks.
+Global explorerLoadingLookupTrace                           := ""
 ; Tracks the active Explorer Shift+click until its matching button-up event.
 Global explorerShiftClickTraceActive                         := False
 ; Buffers Explorer Shift+click diagnostics so mouse callbacks do not write to disk.
@@ -768,7 +770,7 @@ Global k_explorerCtrlAddTraceBufferChars                     := 65536
 ; Minimum delay before Refresh begins its verified Details/content probe.
 Global k_explorerCtrlAddRefreshMinimumWaitMs                 := 300
 ; BEGIN removable Explorer loading-search experiment: False restores descendant search.
-Global k_explorerItemsViewChildrenLoadingEnabled             := True
+Global k_explorerItemsViewChildrenLoadingEnabled             := False
 ; END removable Explorer loading-search experiment.
 ; Shared UIA evidence accepted as proof that an Items View exposes either an
 ; item or a recognized empty-result message.
@@ -3342,11 +3344,8 @@ OnWinActiveChange(hWinEventHook, vEvent, hWnd)
     ControlGetFocus, initFocusedCtrlForWait, ahk_id %hWnd%
     ; Wait for taskbar-spawned Explorer's visible fade before moving; other targets
     ; wait only when their focused control requires Ctrl+Add setup.
-    ; New Everything windows use the native-header timer below, so they also skip
-    ; this focus-dependent wait before direct SysListView32 sizing begins.
-    ; Wait for eligible first-activation fades before placement; new Everything windows use their separate native route.
-    if (isFirstTrackedActivation && vWinProc != "Everything.exe"
-     && (isTaskbarExplorerSpawn || NeedsSendCtrlAddFadeWait(hWnd, initFocusedCtrlForWait))) {
+    ; New Everything windows size after results updates, so they skip this focus-dependent wait.
+    if (isFirstTrackedActivation && vWinProc != "Everything.exe" && (isTaskbarExplorerSpawn || NeedsSendCtrlAddFadeWait(hWnd, initFocusedCtrlForWait))) {
         WaitForFadeInStop(hWnd)
     }
 
@@ -3407,9 +3406,7 @@ OnWinActiveChange(hWinEventHook, vEvent, hWnd)
             sendCtrlAddTargetScan := GetSendCtrlAddTargetScan(hWnd, vWinClass)
 
         initFocusedCtrl := initFocusedCtrlForWait
-        ; Everything's direct native activation attempt needs no focused control.
-        ; Skip focus polling so its search field remains untouched.
-        ; Poll missing focus only for routes that need it; new Everything windows retain the direct native path.
+        ; New Everything windows size from results updates, which need no focus polling here.
         if (!taskbarExplorerMoveMade && !(isFirstTrackedActivation && vWinProc == "Everything.exe")
          && initFocusedCtrl == "") {
             Loop, 99 {
@@ -3432,7 +3429,7 @@ OnWinActiveChange(hWinEventHook, vEvent, hWnd)
             ; Keep Run's earlier placement/window-order handling, but do not classify it
             ; as a file dialog or send it Ctrl+NumpadAdd.
         }
-        ; Use confirmed file-dialog readiness before the Explorer and Everything activation routes below.
+        ; Use confirmed file-dialog readiness before the general shell activation rules.
         else if (dialogKind == "file_dialog") {
             _RequestExplorerCtrlAdd(hWnd, vWinClass, initFocusedCtrl, 0, "", False, True , 0, True, False, True)
         }
@@ -3441,11 +3438,8 @@ OnWinActiveChange(hWinEventHook, vEvent, hWnd)
             ; Use the normal readiness request only when taskbar placement did not claim this new Explorer window.
             _RequestExplorerCtrlAdd(hWnd, vWinClass, initFocusedCtrl, 0, "", False, True)
         }
-        ; Give a newly tracked Everything window its native sizing/retry route before ordinary alignment fallback.
-        else if (isFirstTrackedActivation && vWinProc == "Everything.exe") {
-            _TryAutoFitEverythingResultsColumnsWithRetry(hWnd, 100)
-        ; Otherwise, align normally only when taskbar placement did not already handle this activation.
-        } else if (!taskbarExplorerMoveMade) {
+        ; Everything's first activation leaves sizing to the results-update event.
+        else if (!taskbarExplorerMoveMade && !(isFirstTrackedActivation && vWinProc == "Everything.exe")) {
             ; tooltip, sent to %initFocusedCtrl%
             SendCtrlAdd(hWnd, vWinClass, initFocusedCtrl
                 , _ShouldForceExplorerLoadOnActivate(vWinClass, sendCtrlAddTargetScan, vWinProc, vWinTitle)
@@ -11689,6 +11683,7 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
     global columnAutoAlignBlockFolder, disableSendCtrlHwnd
     global explorerNavigationObservers
     global explorerNavigationStates
+    loadingNavigationScope := _BeginExplorerLoadingCallbackTrace("navigation")
     ; Keep a local reference to the private owner; current always names the latest request.
     requestOwner := _ExplorerCtrlAddState()
 
@@ -11745,8 +11740,10 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
     if (!eventHwnd && requestOwner.current.usesNavigationEvents && requestOwner.current.windowClass == "CabinetWClass")
         eventHwnd := requestOwner.current.hwnd
     ; Stop an unidentified host before updating navigation generations or request state.
-    if (!eventHwnd)
+    if (!eventHwnd) {
+        _EndExplorerLoadingCallbackTrace(loadingNavigationScope)
         return
+    }
     columnState := _ColumnWidthCacheState()
     ; Invalidate and reseed cached widths for this host before publishing its new navigation generation.
     if ((IsObject(columnState.snapshot) && columnState.snapshot.hwnd == eventHwnd)
@@ -11830,6 +11827,7 @@ ExplorerNavigationEvent_NavigateComplete2(pDisp, url) {
             . " hasEventPath=" . !!acceptEventPath
             . " pathWake=" . !!wakePathRequest
             . " wokeRequest=" . !!wakePathRequest, False, traceRequestId)
+    _EndExplorerLoadingCallbackTrace(loadingNavigationScope)
 }
 
 ; Resolve one request's current directory and retain only that request's successful
@@ -14330,6 +14328,7 @@ _ProcessLButton() {
     local activeBeforeLButton, clickTick, columnWidthGesture, ctrlNN, hwnd, listViewClick, x, y
 
     clickTick := A_TickCount
+    loadingClickScope := _BeginExplorerLoadingCallbackTrace("click")
     ; Cancel the first click's deferred fit before any second-click probing.
     SetTimer, SendCtrlAddLabel, Off
     CancelTbcTypingWorkForContextChange()
@@ -14344,17 +14343,27 @@ _ProcessLButton() {
         isBlankSpaceNonExplorer := False
         ; Reset only the lock-clearing candidate, never the actual manual-width lock.
         _TryClearSendCtrlBlockOnFileViewDoubleClick(0, "", 0, 0)
+        _EndExplorerLoadingCallbackTrace(loadingClickScope)
         Return
     }
     columnWidthGesture := _TakeColumnWidthBaseline(hwnd, ctrlNN)
+    widthState := ""
+    ; Keep automatic fits out until the native header's release handling reads its widths.
+    if InStr(ctrlNN, "SysHeader32", True) {
+        widthState := _ColumnWidthCacheState()
+        widthState.headerClick := listViewClick
+    }
     try {
         if (_IsFileViewClickSuperseded(listViewClick, "after_width_baseline"))
             Return
         _RunLButtonGesture(columnWidthGesture, hwnd, ctrlNN, x, y, activeBeforeLButton, listViewClick)
     } finally {
+        if (IsObject(widthState) && widthState.headerClick == listViewClick)
+            widthState.headerClick := ""
         ; An obsolete click must not seed another width-refresh request.
         if (!_IsFileViewClickSuperseded(listViewClick))
             _FinishColumnWidthGesture(columnWidthGesture)
+        _EndExplorerLoadingCallbackTrace(loadingClickScope)
     }
 }
 
@@ -15003,8 +15012,13 @@ GetItemsViewHwndFromUIA(shellEl)
 
 ; Request UIA transaction and provider-connection timeouts from the time remaining
 ; in one readiness probe. UIA may overrun them; zero prevents a new post-deadline call.
-_ApplyExplorerUIABudget(uiaDeadlineTick, requestedTimeoutMs := 2000) {
+_ApplyExplorerUIABudget(uiaDeadlineTick, requestedTimeoutMs := 2000
+                       , ByRef connectionTimeoutAccepted := False
+                       , ByRef transactionTimeoutAccepted := False) {
     global UIA
+
+    connectionTimeoutAccepted  := False
+    transactionTimeoutAccepted := False
 
     if (requestedTimeoutMs <= 0)
         requestedTimeoutMs := 1
@@ -15019,14 +15033,65 @@ _ApplyExplorerUIABudget(uiaDeadlineTick, requestedTimeoutMs := 2000) {
 
     effectiveTimeoutMs := Max(1, effectiveTimeoutMs)
     if IsObject(UIA) {
-        try
+        ; The UIA property setters throw if Windows rejects the requested value.
+        try {
             UIA.TransactionTimeout := effectiveTimeoutMs
+            transactionTimeoutAccepted := True
+        }
         if (uiaDeadlineTick) {
-            try
+            try {
                 UIA.ConnectionTimeout := effectiveTimeoutMs
+                connectionTimeoutAccepted := True
+            }
         }
     }
     return effectiveTimeoutMs
+}
+
+; Start measuring a click or navigation callback only while Explorer's loading lookup is active.
+_BeginExplorerLoadingCallbackTrace(kind) {
+    global explorerLoadingLookupTrace
+
+    if !IsObject(explorerLoadingLookupTrace)
+        return ""
+
+    priorCritical := A_IsCritical
+    Critical, On
+    trace := explorerLoadingLookupTrace
+    scope := ""
+    if IsObject(trace) {
+        tick := A_TickCount
+        previousKind := trace.callbackKind
+        ; Pause the outer callback's clock so a nested callback is counted once.
+        if (previousKind != "")
+            trace[previousKind].elapsedMs += tick - trace.callbackTick
+
+        trace[kind].count += 1
+        trace.callbackDepth += 1
+        trace.callbackKind := kind
+        trace.callbackTick := tick
+        scope := {trace: trace, kind: kind, previousKind: previousKind, depth: trace.callbackDepth}
+    }
+    Critical, %priorCritical%
+    return scope
+}
+
+; Record the current callback's time and resume timing any enclosing callback.
+_EndExplorerLoadingCallbackTrace(scope) {
+    if !IsObject(scope)
+        return
+
+    trace := scope.trace
+    priorCritical := A_IsCritical
+    Critical, On
+    if (trace.callbackDepth == scope.depth) {
+        tick := A_TickCount
+        trace[scope.kind].elapsedMs += tick - trace.callbackTick
+        trace.callbackDepth -= 1
+        trace.callbackKind := scope.previousKind
+        trace.callbackTick := tick
+    }
+    Critical, %priorCritical%
 }
 
 ; BEGIN removable Explorer loading-search experiment.
@@ -15049,10 +15114,15 @@ _FindExplorerLoadingMessageChildren(itemsEl, targetHwnd, requestId, uiaDeadlineT
 
     descendantElapsedMs := 0
     descendantFound := "not_checked"
+    descendantTimeoutMs := 0
+    descendantConnectionTimeoutAccepted := False
+    descendantTransactionTimeoutAccepted := False
     comparisonStatus := "child_found"
     if !IsObject(childEl) {
         comparisonStatus := "budget_expired"
-        if (_ApplyExplorerUIABudget(uiaDeadlineTick, transactionTimeout)) {
+        descendantTimeoutMs := _ApplyExplorerUIABudget(uiaDeadlineTick, transactionTimeout
+            , descendantConnectionTimeoutAccepted, descendantTransactionTimeoutAccepted)
+        if descendantTimeoutMs {
             descendantStartTick := A_TickCount
             comparisonStatus := "ok"
             try {
@@ -15071,6 +15141,9 @@ _FindExplorerLoadingMessageChildren(itemsEl, targetHwnd, requestId, uiaDeadlineT
             , "hwnd=" . targetHwnd . " childFound=" . (IsObject(childEl) ? 1 : 0)
             . " childStatus=" . childStatus . " childMs=" . childElapsedMs
             . " descendantFound=" . descendantFound . " descendantMs=" . descendantElapsedMs
+            . " descendantTimeoutMs=" . descendantTimeoutMs
+            . " descendantConnectionTimeoutAccepted=" . (descendantConnectionTimeoutAccepted ? 1 : 0)
+            . " descendantTransactionTimeoutAccepted=" . (descendantTransactionTimeoutAccepted ? 1 : 0)
             . " comparisonStatus=" . comparisonStatus
             , False, requestId)
     }
@@ -15150,6 +15223,7 @@ _ProbeExplorerDetailsViewState(targetHwndID                                  ; T
     probeSetupStartTick             := A_TickCount
     probeSetupElapsedMs             := 0
     loadingLookupElapsedMs          := 0
+    loadingLookupTrace              := ""
     ; Preserve UIA's connection timeout so this probe can restore it after applying shorter lookup budgets.
     priorConnectionTimeout          := ""
     ; Preserve UIA's transaction timeout so this probe cannot leave later UIA work with its temporary budget.
@@ -15307,15 +15381,28 @@ _ProbeExplorerDetailsViewState(targetHwndID                                  ; T
         }
 
         ; Honor the shared UIA deadline before starting loading-message discovery.
-        if (!_ApplyExplorerUIABudget(uiaDeadlineTick, transactionTimeout)) {
+        loadingTimeoutMs := _ApplyExplorerUIABudget(uiaDeadlineTick, transactionTimeout
+            , loadingConnectionTimeoutAccepted, loadingTransactionTimeoutAccepted)
+        if (!loadingTimeoutMs) {
             probeResult.reason := "uia_budget_exhausted"
             return probeResult
         }
 
         ; A visible loading message overrides residual ListItem evidence from the
         ; previous folder, so column sizing waits for Explorer to finish rendering.
-        loadingEvidenceEl      := ""
-        loadingLookupStartTick := A_TickCount
+        loadingEvidenceEl := ""
+        if (k_debugTraceExplorerCtrlAddEnabled && requestId != "" && targetClass == "CabinetWClass") {
+            loadingLookupTrace := {callbackDepth: 0, callbackKind: "", callbackTick: 0
+                , click: {count: 0, elapsedMs: 0}, navigation: {count: 0, elapsedMs: 0}}
+            loadingPriorCritical := A_IsCritical
+            Critical, On
+            previousLoadingLookupTrace := explorerLoadingLookupTrace
+            explorerLoadingLookupTrace := loadingLookupTrace
+            loadingLookupStartTick := A_TickCount
+            Critical, %loadingPriorCritical%
+        } else
+            loadingLookupStartTick := A_TickCount
+
         ; Removable experiment: replace this try block with the descendant call below.
         try {
             ; Use the configured direct-child loading scan for Explorer before its general loading-search alternative.
@@ -15323,11 +15410,18 @@ _ProbeExplorerDetailsViewState(targetHwndID                                  ; T
                 loadingEvidenceEl := _FindExplorerLoadingMessageChildren(itemsEl, targetHwndID, requestId, uiaDeadlineTick, transactionTimeout)
             else
                 loadingEvidenceEl := itemsEl.FindFirstBy(k_explorerItemsViewLoadingCondition)
-        }
-        catch e
+        } catch e {
             loadingEvidenceEl := ""
-
-        loadingLookupElapsedMs := A_TickCount - loadingLookupStartTick
+        } finally {
+            if IsObject(loadingLookupTrace) {
+                loadingPriorCritical := A_IsCritical
+                Critical, On
+                loadingLookupElapsedMs := A_TickCount - loadingLookupStartTick
+                explorerLoadingLookupTrace := previousLoadingLookupTrace
+                Critical, %loadingPriorCritical%
+            } else
+                loadingLookupElapsedMs := A_TickCount - loadingLookupStartTick
+        }
         ; Treat positive loading evidence as not-ready before visible-content evidence can authorize sizing.
         if IsObject(loadingEvidenceEl) {
             ; Debug-only raw-parent comparison tests whether a children-only search
@@ -15414,6 +15508,19 @@ _ProbeExplorerDetailsViewState(targetHwndID                                  ; T
         } catch e {
         }
         restoreTimeoutElapsedMs := A_TickCount - restoreTimeoutStartTick
+        loadingTraceFields := ""
+        if IsObject(loadingLookupTrace) {
+            loadingTraceFields := " loadingTimeoutMs=" . loadingTimeoutMs
+                . " loadingConnectionTimeoutAccepted=" . (loadingConnectionTimeoutAccepted ? 1 : 0)
+                . " loadingTransactionTimeoutAccepted=" . (loadingTransactionTimeoutAccepted ? 1 : 0)
+                . " loadingClickCount=" . loadingLookupTrace.click.count
+                . " loadingClickMs=" . loadingLookupTrace.click.elapsedMs
+                . " loadingNavigationCount=" . loadingLookupTrace.navigation.count
+                . " loadingNavigationMs=" . loadingLookupTrace.navigation.elapsedMs
+                . " loadingOverlapMs=" . (loadingLookupTrace.click.elapsedMs + loadingLookupTrace.navigation.elapsedMs)
+                . " loadingOverlapIncomplete=" . (loadingLookupTrace.callbackDepth > 0 ? 1 : 0)
+        }
+
         ; Emit extra probe timing only for a request with a trace identity, after timeout restoration.
         if (requestId != "")
             _DebugTrace_ExplorerCtrlAdd("details_probe_extra_timing"
@@ -15421,6 +15528,7 @@ _ProbeExplorerDetailsViewState(targetHwndID                                  ; T
                 . " loadingLookupMs=" . loadingLookupElapsedMs
                 . " restoreTimeoutMs=" . restoreTimeoutElapsedMs
                 . " deadlineOverrunMs=" . Max(0, A_TickCount - uiaDeadlineTick)
+                . loadingTraceFields
                 , False, requestId)
     }
 }
@@ -16341,6 +16449,25 @@ _RunEverythingResultsAutoFit(everythingHwnd, expectedListViewHwnd, eventTick) {
     _TryAutoFitEverythingResultsColumnsWithRetry(everythingHwnd)
 }
 
+; Suppress Everything's automatic width writes during input or after a manual resize.
+_ShouldSkipEverythingAutoFit(hwnd, ByRef failureInfo) {
+    global disableSendCtrlHwnd
+
+    headerClick := _ColumnWidthCacheState().headerClick
+    if (disableSendCtrlHwnd == hwnd)
+        stage := "manual_resize_block"
+    else if (GetKeyState("LButton", "P") || GetKeyState("RButton", "P")
+          || GetKeyState("MButton", "P") || GetKeyState("XButton1", "P") || GetKeyState("XButton2", "P"))
+        stage := "mouse_button_held"
+    else if (IsObject(headerClick) && headerClick.hwnd == hwnd)
+        stage := "header_gesture_pending"
+    else
+        return False
+
+    failureInfo := {stage: stage, skipped: True}
+    return True
+}
+
 ; Auto-fit Everything's nonzero-width results columns without moving focus.
 ; Native ListView messages must be enabled in Everything. Each call attempts
 ; sizing once without command or keyboard fallbacks.
@@ -16376,7 +16503,7 @@ _TryAutoFitEverythingResultsColumns(everythingHwnd, ByRef failureInfo := "") {
     }
 
     autoFitSucceeded := _AutoFitSysListViewColumns(listViewHwnd
-        , k_nativeSysListViewColumnAutoFitMode, 75, failureInfo)
+        , k_nativeSysListViewColumnAutoFitMode, 75, failureInfo, everythingHwnd)
     failureTrace := ""
     if IsObject(failureInfo) {
         for failureKey, failureValue in failureInfo
@@ -17126,10 +17253,12 @@ _ColumnWidthCacheState() {
     ; activationGesture retains the deferred activation click's fixed before record.
     ; callback owns the bounded refresh queued after a gesture or known operation ends.
     ; epoch rejects work superseded by input, navigation, or our own auto-fit.
+    ; headerClick owns the native header press through release-time width comparison.
     ; mouseInputId changes on discrete mouse input, including a complete click.
     ; refreshId distinguishes replacement refresh requests within the same epoch.
     ; snapshot is retained until a known change; target remembers its native control.
-    static state := {activationGesture: "", callback: "", epoch: 0, mouseInputId: 0, refreshId: 0, snapshot: "", target: ""}
+    static state := {activationGesture: "", callback: "", epoch: 0, headerClick: ""
+        , mouseInputId: 0, refreshId: 0, snapshot: "", target: ""}
     return state
 }
 
@@ -17939,7 +18068,7 @@ _TestNativeColumnWidthSnapshot() {
 ; hang this script. True means every nonzero-width column accepted its width,
 ; including success when all columns were skipped. False stops native callers
 ; without a keyboard fallback. failureInfo identifies the failed operation/column.
-_AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 75, ByRef failureInfo := "") {
+_AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 75, ByRef failureInfo := "", everythingHwnd := 0) {
     static HDM_GETITEMCOUNT                 := 0x1200
     static LVM_GETHEADER                    := 0x101F
     static LVM_GETCOLUMNWIDTH               := 0x101D
@@ -17952,6 +18081,8 @@ _AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 
     static SMTO_ABORTIFHUNG_AND_BLOCK       := 0x0003
 
     failureInfo := ""
+    if (everythingHwnd && _ShouldSkipEverythingAutoFit(everythingHwnd, failureInfo))
+        return False
 
     ; Reject missing or stale window handles before sending any native control messages.
     if (!listViewHwnd || !DllCall("user32\IsWindow", "Ptr", listViewHwnd, "Int")) {
@@ -18020,6 +18151,10 @@ _AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 
         return False
     }
 
+    ; Recheck before discarding the baseline if the header reads overlapped a press.
+    if (everythingHwnd && _ShouldSkipEverythingAutoFit(everythingHwnd, failureInfo))
+        return False
+
     _InvalidateColumnWidthCache(True, "native_auto_align")
     try {
         Loop, %columnCount% {
@@ -18044,6 +18179,9 @@ _AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 
             isHeaderNoFillLastColumn := (mode = "header_no_fill" && columnIndex = columnCount - 1)
             columnWidth              := isHeaderNoFillLastColumn ? LVSCW_AUTOSIZE : requestedWidth
             messageResult            := 0
+            ; Input can begin during a native read. Recheck before changing the width.
+            if (everythingHwnd && _ShouldSkipEverythingAutoFit(everythingHwnd, failureInfo))
+                return False
             ; Require the resize message to complete before interpreting its application result.
             if !DllCall("user32\SendMessageTimeoutW"
                 , "Ptr", listViewHwnd, "UInt", LVM_SETCOLUMNWIDTH
@@ -18078,6 +18216,8 @@ _AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 
                 if (columnPixelWidth < k_headerNoFillLastColumnMinWidth) {
                     columnWidth := k_headerNoFillLastColumnMinWidth
                     messageResult := 0
+                    if (everythingHwnd && _ShouldSkipEverythingAutoFit(everythingHwnd, failureInfo))
+                        return False
                     ; Require the minimum-width update to complete before interpreting its application result.
                     if !DllCall("user32\SendMessageTimeoutW"
                         , "Ptr", listViewHwnd, "UInt", LVM_SETCOLUMNWIDTH
@@ -18110,7 +18250,7 @@ _AutoFitSysListViewColumns(listViewHwnd, mode := "header_no_fill", timeoutMs := 
 /*
 Native column alignment (condensed pseudo-code)
 
-Everything's first activation (100 ms retry) or results update (25 ms)
+Everything results update (25 ms retry)
     -> _TryAutoFitEverythingResultsColumnsWithRetry(...)
 Native ListView activation, click/navigation, wheel or header (25 ms retry)
     -> AutoFitSysListViewColumns(...)
@@ -18123,7 +18263,7 @@ Both wrappers call _RequestNativeColumnAutoFit(request):
     retryQueued = False
     try:
         succeeded = _RunNativeColumnAutoFitAttempt(request, False)  # Align.
-        if !succeeded and !gExiting:
+        if !succeeded and !gExiting and !failureInfo.skipped:
             schedule _RetryNativeColumnAutoFit(request) once
             retryQueued = True                  # Stay busy during the wait.
         return succeeded
@@ -18185,7 +18325,7 @@ _RequestNativeColumnAutoFit(request, ByRef failureInfo := "") {
         if (request.kind = "native")
             request.hwnd := DllCall("user32\GetAncestor", "Ptr", request.listViewHwnd, "UInt", 2, "Ptr")
         succeeded := _RunNativeColumnAutoFitAttempt(request, False, failureInfo)
-        if (!succeeded && !gExiting) {
+        if (!succeeded && !gExiting && !(IsObject(failureInfo) && failureInfo.skipped)) {
             request.epoch := _ColumnWidthCacheState().epoch
             callback := Func("_RetryNativeColumnAutoFit").Bind(request)
             priorCritical := A_IsCritical
@@ -25542,7 +25682,11 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
 
     ; Resolve the primary address toolbar because its window text can identify locations that COM did not return.
     primaryToolbarLookupStartTick := A_TickCount
-    ControlGet, toolbarHwnd1, Hwnd,, ToolbarWindow323, ahk_id %hwnd%
+    try {
+        ControlGet, toolbarHwnd1, Hwnd,, ToolbarWindow323, ahk_id %hwnd%
+    } catch {
+        toolbarHwnd1 := 0
+    }
     primaryToolbarLookupElapsedMs := A_TickCount - primaryToolbarLookupStartTick
     primaryToolbarTextElapsedMs := 0
     ; Read the primary address-toolbar text only after that control's HWND was found.
@@ -25560,7 +25704,11 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
     if (dirText = "" || dirText = "Address Band") {
         ; Resolve the alternate address toolbar because Explorer layouts can expose the useful text under this ClassNN.
         alternateToolbarLookupStartTick := A_TickCount
-        ControlGet, toolbarHwnd2, Hwnd,, ToolbarWindow324, ahk_id %hwnd%
+        try {
+            ControlGet, toolbarHwnd2, Hwnd,, ToolbarWindow324, ahk_id %hwnd%
+        } catch {
+            toolbarHwnd2 := 0
+        }
         alternateToolbarLookupElapsedMs := A_TickCount - alternateToolbarLookupStartTick
         ; Read the alternate only when it exists because GetWindowTextTimeout requires a valid target HWND.
         ; Read the alternate toolbar's text only after its handle lookup succeeds.
@@ -25572,6 +25720,9 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
     }
     ; Normalize the toolbar fallback so it can be compared with native, automation, and dialog folder identities.
     dirText := _NormalizeExplorerFolderIdentity(dirText)
+    ; Treat the generic address-bar label as an empty lookup before caching the result.
+    if (dirText = "Address Band")
+        dirText := ""
     ; Trace the final toolbar fallback after both toolbar opportunities have been considered.
     if (traceRequestId != "")
         _DebugTrace_ExplorerCtrlAdd("explorer_path_toolbar_fallback"
@@ -28929,7 +29080,6 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::idiosyncracy::idiosyncrasy
 ::ignorence::ignorance
 ::ihaca::Ithaca
-::iits the::it's the
 ::illegimacy::illegitimacy
 ::illiegal::illegal
 ::illution::illusion
@@ -29200,6 +29350,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::its optional::it's optional
 ::its our::it's our
 ::its over::it's over
+::its particularly::it's particularly
 ::its possible::it's possible
 ::its raining::it's raining
 ::its ready::it's ready
