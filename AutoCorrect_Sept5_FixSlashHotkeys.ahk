@@ -11550,6 +11550,30 @@ _HasExplorerNavigationObserver(hwnd) {
     return False
 }
 
+; Connect the resolved tab after startup has attempted its first alignment.
+_ConnectExplorerStartupNavigationObserver(hwnd, observerTarget, requestId) {
+    global gExiting
+
+    if (gExiting || !IsForegroundWindow(hwnd) || GetWindowClassName(hwnd) != "CabinetWClass")
+        return
+
+    ; The startup request may have outlived its active tab while the timer waited.
+    activeTabHwnd := 0
+    try
+        ControlGet, activeTabHwnd, Hwnd,, ShellTabWindowClass1, % "ahk_id " hwnd
+    catch
+        activeTabHwnd := 0
+    if (activeTabHwnd != observerTarget.activeTabHwnd || !IsForegroundWindow(hwnd))
+        return
+
+    observerStartTick := A_TickCount
+    connected := _EnsureExplorerNavigationObserver(observerTarget.shellWin, hwnd, activeTabHwnd)
+    _DebugTrace_ExplorerCtrlAdd("explorer_path_observer_setup"
+        , "elapsedMs=" . (A_TickCount - observerStartTick)
+        . " hwnd=" . hwnd . " activeTabHwnd=" . activeTabHwnd
+        . " phase=after_startup_dispatch connected=" . connected, False, requestId)
+}
+
 ; Retain and connect the Shell.Application tab object that GetExplorerPath()
 ; already resolved. Its matching NavigateComplete2 event can provide a fast
 ; filesystem-path candidate; unsupported URLs still use the active-view PIDL.
@@ -11837,16 +11861,23 @@ _GetExplorerCtrlAddRequestPath(targetHwnd, windowClass, requestId, ByRef request
     ; Keep a local reference to the private owner; current always names the latest request.
     requestOwner := _ExplorerCtrlAddState()
 
-    ; Include observer setup and cleanup in the complete resolver-call duration.
+    request := requestOwner.current
+    if (request.id != requestId) {
+        requestIsCurrent := False
+        return ""
+    }
+
     pathCallStartTick := A_TickCount
-    preferredResolver := requestOwner.current.locationResolver
+    preferredResolver := request.locationResolver
     if (windowClass == "#32770") {
         location    := _ResolveDialogFolderLocation(targetHwnd, preferredResolver, requestId)
         currentPath := location.path
         resolver    := location.resolver
     }
     else {
-        currentPath := GetExplorerPath(targetHwnd, requestId)
+        ; Startup polls for a stable path and can defer observer setup through the final path recheck.
+        startupRequest := (windowClass == "CabinetWClass" && request.requireStablePath) ? request : ""
+        currentPath := GetExplorerPath(targetHwnd, requestId, startupRequest)
         resolver    := "shell"
     }
 
@@ -11990,6 +12021,8 @@ _CreateExplorerCtrlAddRequest() {
     request.startTick                            := 0
     ; Press ID at request creation, checked before saving a folder for the next click.
     request.startClickId                         := 0
+    ; Shell tab cache entry for the observer to connect after the first alignment attempt.
+    request.startupObserver                      := ""
     ; Prevents repeated native-path comparisons for the same unchanged toolbar
     ; baseline; this exists only to keep diagnostic tracing bounded per request.
     request.toolbarBaselineCrosscheckMade        := False
@@ -13342,6 +13375,14 @@ _RunExplorerCtrlAddWhenReady(request) {
         . " detailsReason=[" . contentProbeDetailsReason . "]"
         . " hasResolvedTarget=" . IsObject(verifiedResolvedTarget)
         , True, requestId)
+
+    ; Set up future navigation events on a separate timer after startup dispatch.
+    observerTarget := request.startupObserver
+    request.startupObserver := ""
+    if (IsObject(observerTarget) && request.id == requestOwner.current.id) {
+        observerCallback := Func("_ConnectExplorerStartupNavigationObserver").Bind(requestTargetHwnd, observerTarget, requestId)
+        SetTimer, %observerCallback%, -1
+    }
     Return
 }
 
@@ -25303,7 +25344,7 @@ _ResolveDialogFolderLocation(hwndDlg, preferredResolver := "", traceRequestId :=
     return { path: "", resolver: "" }
 }
 
-GetExplorerPath(hwnd := "", traceRequestId := "") {
+GetExplorerPath(hwnd := "", traceRequestId := "", startupRequest := "") {
     ; Read the OS-generation flag because Windows 10 and Windows 11 expose Explorer locations differently.
     global k_isWin11
 
@@ -25373,6 +25414,11 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
         return expTitle
     }
 
+    ; Only the tab resolved by this startup sample may supply its deferred observer.
+    deferObserver := IsObject(startupRequest)
+    if (deferObserver)
+        startupRequest.startupObserver := ""
+
     ; Lazily create Shell.Application so the matching Explorer tab object can supply its IShellBrowser interface.
     ; Create the shared Shell.Application object only when absent, before cached-tab or collection queries.
     if !IsObject(shellApp) {
@@ -25420,9 +25466,13 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
     ; Reuse cached state only when it is a valid object because failed or empty entries cannot safely be dereferenced.
     ; Try an available cached host before scanning the full shell-window collection.
     if (IsObject(cacheItem)) {
-        ; Reconnect observation only for the same active tab and a retained shell object before using its cache.
-        if (cacheItem.activeTabHwnd = activeTabHwnd && IsObject(cacheItem.shellWin))
-            _EnsureExplorerNavigationObserver(cacheItem.shellWin, hwnd, activeTabHwnd)
+        ; Keep startup confirmation reads free of observer setup, even on cache hits.
+        if (cacheItem.activeTabHwnd = activeTabHwnd && IsObject(cacheItem.shellWin)) {
+            if (deferObserver)
+                startupRequest.startupObserver := cacheItem
+            else
+                _EnsureExplorerNavigationObserver(cacheItem.shellWin, hwnd, activeTabHwnd)
+        }
 
         ; Apply a 10 ms throttle because tight polling loops do not need to repeat COM work within the same instant.
         ; Allow the short cache throttle only without a pending navigation event, before performing a new path read.
@@ -25654,8 +25704,8 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
     ; Keep the matched active-tab automation object alive as an event source.
     ; A matching filesystem NavigateComplete2 URL may satisfy a path-changing
     ; CabinetWClass request; every other case retains the native PIDL lookup.
-    ; Attach a navigation observer only after a matching shell window was found.
-    if IsObject(foundWin) {
+    ; Attach immediately only outside startup, after a matching shell window was found.
+    if (!deferObserver && IsObject(foundWin)) {
         observerStartTick := A_TickCount
         _EnsureExplorerNavigationObserver(foundWin, hwnd, activeTabHwnd)
         ; Trace observer setup after it completes, before returning the discovered folder.
@@ -25670,6 +25720,8 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
     if (foundPath != "") {
         ; Cache the active tab, shell COM object, path, and timestamp so subsequent navigation polls avoid enumeration.
         cacheMap[hwnd] := { "activeTabHwnd": activeTabHwnd, "shellWin": foundWin, "lastPath": foundPath, "lastTick": A_TickCount }
+        if (deferObserver)
+            startupRequest.startupObserver := cacheMap[hwnd]
         ; Return the matched tab's normalized folder identity because it identifies the current Explorer location.
         return foundPath
     }
@@ -25736,6 +25788,8 @@ GetExplorerPath(hwnd := "", traceRequestId := "") {
 
     ; Cache the fallback result, including an empty value, so immediate repeated calls can still use the short throttle.
     cacheMap[hwnd] := { "activeTabHwnd": activeTabHwnd, "shellWin": foundWin, "lastPath": dirText, "lastTick": A_TickCount }
+    if (deferObserver)
+        startupRequest.startupObserver := IsObject(foundWin) ? cacheMap[hwnd] : ""
     ; Return the best address-toolbar text found, or empty when neither COM nor the toolbars identified a location.
     return dirText
 }
@@ -30459,6 +30513,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ; ::tghis::this  ; Disabled because the trigger contains an extra 'g'.
 ::tshi::this
 ::thsi::this
+::htsi::this
 ::th::the
 ::thatt he::that the
 ::thatthe::that the
