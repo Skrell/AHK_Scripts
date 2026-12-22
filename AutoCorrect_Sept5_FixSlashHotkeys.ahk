@@ -27654,32 +27654,32 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ::ou::you
 ::u::you
 ::em::me
-; ::db::dB
+; ::db::dB  ; Covered by pattern :?:db::dB.
 ; Specific whole-word corrections take priority over generic rules at the same ending event.
-; ::uccessfully::successfully
+; ::uccessfully::successfully  ; Covered by screened pattern :BCTk-1*:uccess::success.
 ; Specific line/lines misspellings; preserve valid lien/liens and alien/aliens.
-; ::airlien::airline
-; ::airliens::airlines
-; ::baselien::baseline
+; ::airlien::airline  ; Covered by screened pattern :BCTk-1*:airlien::airline.
+; ::airliens::airlines  ; Covered by screened pattern :BCTk-1*:airlien::airline.
+; ::baselien::baseline  ; Covered by screened pattern :BCTk-1?:elien::eline.
 ::crystallien::crystalline
-; ::deadlien::deadline
-; ::declien::decline
-; ::decliens::declines
-; ::disciplien::discipline
-; ::discipliens::disciplines
+; ::deadlien::deadline  ; Covered by screened pattern :BCTk-1?*:dlien::dline.
+; ::declien::decline  ; Covered by screened pattern :BCTk-1*:declien::decline.
+; ::decliens::declines  ; Covered by screened pattern :BCTk-1*:declien::decline.
+; ::disciplien::discipline  ; Covered by screened pattern :BCTk-1*:disciplien::discipline.
+; ::discipliens::disciplines  ; Covered by screened pattern :BCTk-1*:disciplien::discipline.
 ::gasolien::gasoline
 ::guideliens::guidelines
-; ::headlien::headline
-; ::headliens::headlines
-; ::inclien::incline
-; ::incliens::inclines
-; ::inlien::inline
-; ::inliens::inlines
+; ::headlien::headline  ; Covered by screened pattern :BCTk-1?*:dlien::dline.
+; ::headliens::headlines  ; Covered by screened pattern :BCTk-1?*:dlien::dline.
+; ::inclien::incline  ; Covered by screened pattern :BCTk-1*:inclien::incline.
+; ::incliens::inclines  ; Covered by screened pattern :BCTk-1*:inclien::incline.
+; ::inlien::inline  ; Covered by screened pattern :BCTk-1?*:nlien::nline.
+; ::inliens::inlines  ; Covered by screened pattern :BCTk-1?*:nlien::nline.
 ::offlien::offline
-; ::onlien::online
+; ::onlien::online  ; Covered by screened pattern :BCTk-1?*:nlien::nline.
 ::outlien::outline
-; ::pipelien::pipeline
-; ::timelien::timeline
+; ::pipelien::pipeline  ; Covered by screened pattern :BCTk-1?:elien::eline.
+; ::timelien::timeline  ; Covered by screened pattern :BCTk-1?:elien::eline.
 ; Wait for the word ending: "occuranc" must not expand before the final "e".
 ::occuranc::occurrence
 ::occurance::occurrence
@@ -27690,7 +27690,7 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ; Specific any-word misspellings; preserve valid nay and naysayer.
 ::naybody::anybody
 ::naymore::anymore
-; ::nayone::anyone
+; ::nayone::anyone  ; Covered by screened pattern :BCTk-1?*:nayon::anyon.
 ::naything::anything
 ::naytime::anytime
 ::nayway::anyway
@@ -27713,25 +27713,25 @@ Return  ; This makes the above hotstrings do nothing so that they override the i
 ; Specific load misspellings; preserve internal olad/loda in correctly spelled words.
 ; The screened ending-only loda rule covers loda/downloda/uploda/reloda.
 ::downlodaable::downloadable
-; ::downlodaed::downloaded
-; ::downlodaing::downloading
-; ::downlodas::downloads
-; ::downolad::download
-; ::downoladable::downloadable
-; ::downoladed::downloaded
-; ::downolading::downloading
-; ::downolads::downloads
-; ::lodaed::loaded
-; ::lodaing::loading
-; ::lodas::loads
+; ::downlodaed::downloaded  ; Covered by screened pattern :BCTk-1?*:lodaed::loaded.
+; ::downlodaing::downloading  ; Covered by screened pattern :BCTk-1?*:lodaing::loading.
+; ::downlodas::downloads  ; Covered by screened pattern :BCTk-1?*:lodas::loads.
+; ::downolad::download  ; Covered by screened pattern :BCTk-1*:downolad::download.
+; ::downoladable::downloadable  ; Covered by screened pattern :BCTk-1*:downolad::download.
+; ::downoladed::downloaded  ; Covered by screened pattern :BCTk-1*:downolad::download.
+; ::downolading::downloading  ; Covered by screened pattern :BCTk-1*:downolad::download.
+; ::downolads::downloads  ; Covered by screened pattern :BCTk-1*:downolad::download.
+; ::lodaed::loaded  ; Covered by screened pattern :BCTk-1?*:lodaed::loaded.
+; ::lodaing::loading  ; Covered by screened pattern :BCTk-1?*:lodaing::loading.
+; ::lodas::loads  ; Covered by screened pattern :BCTk-1?*:lodas::loads.
 ::olad::load
 ::oladed::loaded
 ::olading::loading
 ::olads::loads
 ::reolad::reload
-; ::uplodaed::uploaded
-; ::upolad::upload
-; ::upoladed::uploaded
+; ::uplodaed::uploaded  ; Covered by screened pattern :BCTk-1?*:lodaed::loaded.
+; ::upolad::upload  ; Covered by screened pattern :BCTk-1?*:upolad::upload.
+; ::upoladed::uploaded  ; Covered by screened pattern :BCTk-1?*:upolad::upload.
 ;------------------------------------------------------------------------------
 ; Common Misspellings - the main list
 ;------------------------------------------------------------------------------
