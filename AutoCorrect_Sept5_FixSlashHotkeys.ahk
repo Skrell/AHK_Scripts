@@ -9417,9 +9417,9 @@ _IsFileViewClickSuperseded(click, phase := "") {
     return True
 }
 
-; Retain press identity for file-view cancellation and native/WinForms click pairs.
+; Retain press identity and separate first presses for native lists and DirectUI views.
 _SysListViewBlankClickState() {
-    static state := {id: 0, first: ""}
+    static state := {directUIFirst: "", first: "", id: 0}
     return state
 }
 
@@ -11005,36 +11005,32 @@ EnsureFocusedCtrlTarget(hwndTop, ctrlNN, totalMs := 60, refocusEveryMs := 15, to
 
 ; Pair two presses in the same DirectUI Items View within the system double-click limits.
 ; A dialog can reuse an earlier folder reading from the same native file view.
-_CaptureExplorerDirectUIDoubleClick(hwnd, windowClass, ctrlNN, x, y, clickId, initialPath, isColumnHeader := False) {
-    global k_DoubleClickTime
-    static firstClick := ""
+_CaptureExplorerDirectUIDoubleClick(click, windowClass, ctrlNN, initialPath, isColumnHeader := False) {
+    state := _SysListViewBlankClickState()
+    hwnd  := click.hwnd
 
     isEligible := !isColumnHeader
                && (windowClass == "CabinetWClass" || windowClass == "#32770")
                && InStr(ctrlNN, "DirectUIHWND", True)
     if (!isEligible) {
-        firstClick := ""
+        state.directUIFirst := ""
         return ""
     }
 
-    currentTick := A_TickCount
-    if IsObject(firstClick) {
-        elapsedMs := currentTick - firstClick.tick
-        if (elapsedMs < 0)
-            elapsedMs += 0x100000000
-
-        maxDeltaX := Max(1, Floor(DllCall("user32\GetSystemMetrics", "Int", 36, "Int") / 2))
-        maxDeltaY := Max(1, Floor(DllCall("user32\GetSystemMetrics", "Int", 37, "Int") / 2))
-        if (firstClick.hwnd == hwnd
-         && firstClick.ctrlNN == ctrlNN
-         && firstClick.windowClass == windowClass
-         && elapsedMs <= k_DoubleClickTime
-         && Abs(x - firstClick.x) <= maxDeltaX
-         && Abs(y - firstClick.y) <= maxDeltaY) {
-            matchedClick := firstClick
-            firstClick   := ""
-            return matchedClick
+    ; Dialog timing starts at mouse-down on both presses. Keep Explorer's existing timing.
+    currentTick := windowClass == "#32770" ? click.tick : A_TickCount
+    matchedClick := _MatchExplorerDirectUIPress(click, windowClass, ctrlNN, currentTick)
+    ; Consume the saved press only after classification and while this click still owns it.
+    if IsObject(matchedClick) {
+        priorCritical := A_IsCritical
+        Critical, On
+        if (click.id != state.id || state.directUIFirst != matchedClick) {
+            Critical, %priorCritical%
+            return ""
         }
+        state.directUIFirst := ""
+        Critical, %priorCritical%
+        return matchedClick
     }
 
     initialViewHwnd := 0
@@ -11044,7 +11040,7 @@ _CaptureExplorerDirectUIDoubleClick(hwnd, windowClass, ctrlNN, x, y, clickId, in
         baseline     := request.dialogFolderSnapshot
         ; Reuse the earlier path only for the next press in the same visible native view.
         if (request.hwnd == hwnd && IsObject(baseline)
-         && clickId == baseline.clickId + 1 && ctrlNN == baseline.ctrlNN
+         && click.id == baseline.clickId + 1 && ctrlNN == baseline.ctrlNN
          && IsForegroundWindow(hwnd)) {
             ControlGet, currentViewHwnd, Hwnd,, %ctrlNN%, ahk_id %hwnd%
             if (currentViewHwnd == baseline.viewHwnd && IsForegroundWindow(hwnd)
@@ -11059,22 +11055,44 @@ _CaptureExplorerDirectUIDoubleClick(hwnd, windowClass, ctrlNN, x, y, clickId, in
     ; Publish only while this press still owns the click tracker.
     priorCritical := A_IsCritical
     Critical, On
-    if (clickId != _SysListViewBlankClickState().id) {
+    if (click.id != state.id) {
         Critical, %priorCritical%
         return ""
     }
-    firstClick := { ctrlNN: ctrlNN
-                  , hwnd: hwnd
-                  , initialPath: initialPath
-                  , initialViewHwnd: initialViewHwnd
-                  , tick: currentTick
-                  , windowClass: windowClass
-                  , x: x
-                  , y: y }
+    state.directUIFirst := { ctrlNN: ctrlNN
+                           , hwnd: hwnd
+                           , initialPath: initialPath
+                           , initialViewHwnd: initialViewHwnd
+                           , tick: currentTick
+                           , windowClass: windowClass
+                           , x: click.x
+                           , y: click.y }
     Critical, %priorCritical%
     if (initialViewHwnd)
         _DebugTrace_ExplorerCtrlAdd("dialog_first_click_baseline_reused"
             , "hwnd=" . hwnd . " viewHwnd=" . initialViewHwnd . " path=[" . initialPath . "]", False, 0)
+    return ""
+}
+
+; Preview a DirectUI pair without consuming it. Both checks use the same system limits.
+_MatchExplorerDirectUIPress(click, windowClass, ctrlNN, currentTick) {
+    global k_DoubleClickTime
+
+    firstClick := _SysListViewBlankClickState().directUIFirst
+    if (!IsObject(firstClick) || firstClick.hwnd != click.hwnd
+     || !(firstClick.ctrlNN == ctrlNN) || !(firstClick.windowClass == windowClass))
+        return ""
+
+    elapsedMs := currentTick - firstClick.tick
+    if (elapsedMs < 0)
+        elapsedMs += 0x100000000
+    if (elapsedMs > k_DoubleClickTime)
+        return ""
+
+    maxDeltaX := Max(1, Floor(DllCall("user32\GetSystemMetrics", "Int", 36, "Int") / 2))
+    maxDeltaY := Max(1, Floor(DllCall("user32\GetSystemMetrics", "Int", 37, "Int") / 2))
+    if (Abs(click.x - firstClick.x) <= maxDeltaX && Abs(click.y - firstClick.y) <= maxDeltaY)
+        return firstClick
     return ""
 }
 
@@ -12081,6 +12099,7 @@ TIME                  EVENT AND CALL STACK
   |                       `-- Same dialog and V0 -> reuse saved Desktop path
   |
   |  Second press     ~LButton -> _ProcessLButton() -> _RunLButtonGesture()
+  |                   |-- _MatchExplorerDirectUIPress() -> mouse-down pair, skip GetExplorerPath()
   |                   |-- _CaptureExplorerDirectUIDoubleClick()
   |                   |   `-- Returns saved first-press record (Desktop, V0)
   |                   `-- _HandleLButtonDoubleClick()
@@ -14412,7 +14431,7 @@ _ProcessLButton() {
 _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBeforeLButton, listViewClick) {
     global
     local _winClassD
-    local columnResizeDetected, directUIClickKind, directUIReadStatus, headerReleasePoint, headerRetryTarget
+    local columnResizeDetected, dialogPairCandidate, directUIClickKind, directUIReadStatus, headerReleasePoint, headerRetryTarget
     local headerRetrySucceeded, headerTraceCandidate, headerTraceDownTick, headerTraceProbeTick, initTime
     local isColumnHeader, isExplorerDirectUIClick, isExplorerDirectUIColumnHeader
     local isExplorerNavigationHeader, isItemClick, navigationHeaderKind
@@ -14490,6 +14509,14 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
                                      || (!isExplorerNavigationHeader && _IsExplorerNavigationSurfaceCtrl(_winCtrlD))
                                      || (isExplorerNavigationHeader  && navigationHeaderKind != "refresh")))
 
+    ; A possible second press uses the first folder. Keep a fresh read for activation and single clicks.
+    dialogPairCandidate := False
+    if (_winClassD == "#32770" && isExplorerDirectUIClick && allowDoubleClicks && activeBeforeLButton == _winIdD) {
+        dialogPairCandidate := IsObject(_MatchExplorerDirectUIPress(listViewClick, _winClassD, _winCtrlD, listViewClick.tick))
+        if (dialogPairCandidate)
+            shouldCaptureNavigationPath := False
+    }
+
     ; Start optional path timing immediately before the conditional folder lookup.
     if headerTraceCandidate
         headerTraceProbeTick := A_TickCount
@@ -14505,6 +14532,7 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
         _DebugTrace_ExplorerHeader("header_click_path_probe"
             , "hwnd=" . _winIdD . " lookupRequested=" . shouldCaptureNavigationPath
             . " elapsedMs=" . (A_TickCount - headerTraceProbeTick) . " pathAvailable=" . (navigationStartPath != "")
+            . (dialogPairCandidate ? " reason=dialog_second_press" : "")
             , False, headerTraceDownTick)
         headerTraceProbeTick := A_TickCount
     }
@@ -14555,8 +14583,8 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
     ; A confirmed column header can sort or resize a column, but never opens a
     ; folder, so exclude it from DirectUI double-click navigation detection.
     isExplorerDirectUIColumnHeader := (directUIClickKind == "header")
-    explorerDirectUIDoubleClick    := _CaptureExplorerDirectUIDoubleClick(_winIdD, _winClassD, _winCtrlD
-        , lbX1, lbY1, listViewClick.id, navigationStartPath, isExplorerDirectUIColumnHeader || directUIClickKind == "unknown")
+    explorerDirectUIDoubleClick    := _CaptureExplorerDirectUIDoubleClick(listViewClick, _winClassD, _winCtrlD
+        , navigationStartPath, isExplorerDirectUIColumnHeader || directUIClickKind == "unknown")
 
     ; If this press is aimed at a different top-level window, defer all UIA hit
     ; testing and column work until Windows completes the focus change.
@@ -14893,8 +14921,7 @@ _RunLButtonGesture(columnWidthGesture, _winIdD, _winCtrlD, lbX1, lbY1, activeBef
             isItemClick                    := False
             isBlankSpaceExplorer           := False
             ; Clear the uncertain click candidate now that its header identity is known.
-            _CaptureExplorerDirectUIDoubleClick(_winIdD, _winClassD, _winCtrlD, lbX1, lbY1
-                , listViewClick.id, navigationStartPath, True)
+            _CaptureExplorerDirectUIDoubleClick(listViewClick, _winClassD, _winCtrlD, navigationStartPath, True)
         }
     }
 
